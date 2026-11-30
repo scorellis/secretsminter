@@ -31,6 +31,8 @@ tested code behind it; everything else says `NOT BUILT`. A capability is never c
 | [0024](0024-onboarding-guide.md) | Onboarding guide (`docs/USING.md`) — the "read this repo and set me up" flow, ephemeral-first | **DONE 2026-08-06 — AI-followable clone-to-first-mint guide + README pointer; env-var names code-verified** |
 | [0025](0025-turnkey-mcp-setup.md) | Turnkey MCP setup — daemon `.env` loading + `init` emits the `claude mcp add`/`.mcp.json` registration; crystal-clear deploy docs + troubleshooting | **DONE 2026-08-06 — resolvable `node <cli.js>` registration (no global install); docs verified by following them literally; 233 tests** |
 | [0026](0026-cloudflare-access-service-token.md) | Cloudflare Access service tokens: mint, place two values at GitHub, keychain store, rotation write-back | **active — NOT BUILT** |
+| [0027](0027-cloudflare-api-token-provider.md) | Cloudflare API-token provider: mint custom-scoped tokens (policies), rotate, revoke; manifest-permitted scope sets | **active — NOT BUILT** |
+| [0028](0028-macos-keychain-store.md) | macOS Keychain store: place a minted secret into the login keychain (no value in argv), overwrite-on-rotate | **active — NOT BUILT** |
 
 **Roadmap:** every control that can be built without live credentials is now **done** — the MCP server
 serves (0002), the signed manifest + allow-list are enforced (0006), the out-of-band approval + fail-
