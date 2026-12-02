@@ -6,6 +6,32 @@ publishes packages.
 
 ## [Unreleased]
 
+### Added — Cloudflare Access service tokens + macOS Keychain store (2026-12-02, stories 0026 + 0028, PARTIAL)
+
+Built and unit-tested against fakes; **no live mint yet** — the first live run is the operator's
+(`docs/USING.md` section 8). Both stories stay PARTIAL until it succeeds.
+
+- **`cloudflare-access` provider** (`packages/providers/src/cloudflare-access.ts`) — mints an Access
+  service token (client id + client secret, both held as `SecretValue`s), verifies it with a 2xx from a
+  gated URL, revokes by token id. Rotation creates a new token; Cloudflare's revoke-first `rotate`
+  endpoint is deliberately not used. Endpoints and the `Access: Service Tokens Write` permission were
+  checked against Cloudflare's API spec (recorded in story 0026).
+- **Two-value credentials** (ADR 0015) — `MintedSecret.companion` + `PlaceTarget.companionName`; the
+  allow-list checks both names on their own; a pair/target shape mismatch is refused before any write.
+- **GitHub Actions pair placement** — both values sealed before either is written; one retry each; a
+  pair that cannot be completed is deleted (`PairPlacementError`), never left mismatched.
+- **`keychain` store** (`packages/providers/src/keychain.ts`, macOS only) — writes through
+  `security -i` on standard input, so no value is ever in an argument vector; values outside a safe
+  character set are refused (the spike found `security -i` echoes malformed input to stderr, which is
+  never captured); overwrite-in-place, read-back compare, previous pair restored on failure. Manifest
+  entries and `secretsminter allow` gain `--service`.
+- **Rotation write-back** in the broker for credentials with a vendor-side id: new → verify → place →
+  verify → revoke old. A failure before the revoke deletes the NEW credential; a failed revoke is kept
+  in `pendingRevoke` and retried. A failed `mint_and_place` revokes the orphan it minted. Re-minting
+  over a managed vendor credential is refused (`already-managed`). Rotation re-asserts the allow-list.
+- **One provider-id registry** — `PROVIDER_IDS` in core; the MCP schema, the result whitelist and the
+  daemon's `PROVIDER_FACTORIES` derive from it, and a test asserts they agree.
+
 ### Added — P0: charter, scaffold, and the security core (2026-07-29)
 
 - **Planning bundle** — charter/README, `SECURITY.md` (threat model), `AI_REVIEW.md` (open invitation

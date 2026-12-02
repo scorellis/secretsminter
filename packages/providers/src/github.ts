@@ -206,9 +206,17 @@ export class GithubActionsStore implements Store {
     // Defense in depth (the allow-list already matched this target): a secret name is a single path
     // segment — never a '/' — and every interpolated segment is percent-encoded so a crafted name/repo
     // can't traverse or reshape the URL path within the fixed api.github.com host.
-    if (target.name.includes("/")) throw new Error("github-actions store: secret name must not contain '/'");
+    const names = target.companionName !== undefined ? [target.name, target.companionName] : [target.name];
+    if (names.some((n) => n.includes("/"))) {
+      throw new Error("github-actions store: secret name must not contain '/'");
+    }
+    if ((secret.companion !== undefined) !== (target.companionName !== undefined)) {
+      throw new PairPlacementError("pair-shape-mismatch");
+    }
+    if (target.companionName !== undefined && target.companionName === target.name) {
+      throw new PairPlacementError("pair-shape-mismatch");
+    }
     const repoPath = target.repo.split("/").map(encodeURIComponent).join("/");
-    const secretName = encodeURIComponent(target.name);
     const token = await this.#getToken();
     const auth = { ...GH_HEADERS, Authorization: `Bearer ${token}` };
 
@@ -216,16 +224,65 @@ export class GithubActionsStore implements Store {
     if (keyRes.status >= 400) throw new Error(`github public-key failed (HTTP ${keyRes.status})`);
     const pk = JSON.parse(await keyRes.text()) as { key?: string; key_id?: string };
     if (!pk.key || !pk.key_id) throw new Error("github public-key: malformed response");
+    const keyId = pk.key_id;
 
-    const encryptedValue = await this.#seal(secret.material.expose(), pk.key);
-    const putRes = await this.#http(
-      `${GH_API}/repos/${repoPath}/actions/secrets/${secretName}`,
-      {
-        method: "PUT",
-        headers: { ...auth, "Content-Type": "application/json" },
-        body: JSON.stringify({ encrypted_value: encryptedValue, key_id: pk.key_id }),
-      },
-    );
-    if (putRes.status >= 400) throw new Error(`github put-secret failed (HTTP ${putRes.status})`);
+    // Seal EVERY value before writing ANY, so an encryption failure writes nothing. Only ciphertext
+    // leaves the process; plaintext exists here only as the argument to the sealed box.
+    const writes: { name: string; ciphertext: string }[] = [];
+    if (secret.companion !== undefined && target.companionName !== undefined) {
+      writes.push({ name: target.companionName, ciphertext: await this.#seal(secret.companion.expose(), pk.key) });
+    }
+    writes.push({ name: target.name, ciphertext: await this.#seal(secret.material.expose(), pk.key) });
+
+    const put = async (name: string, ciphertext: string): Promise<number> =>
+      (
+        await this.#http(`${GH_API}/repos/${repoPath}/actions/secrets/${encodeURIComponent(name)}`, {
+          method: "PUT",
+          headers: { ...auth, "Content-Type": "application/json" },
+          body: JSON.stringify({ encrypted_value: ciphertext, key_id: keyId }),
+        })
+      ).status;
+
+    if (writes.length === 1) {
+      const status = await put(writes[0]!.name, writes[0]!.ciphertext);
+      if (status >= 400) throw new Error(`github put-secret failed (HTTP ${status})`);
+      return;
+    }
+
+    // A pair: both values or neither (story 0026). GitHub has no multi-secret transaction, and an
+    // Actions secret cannot be read back, so a previous value can never be restored. Each write gets
+    // one retry; if the pair still cannot be completed, BOTH names are deleted, so the destination
+    // holds neither value rather than a mismatched pair (new id + stale secret) that fails confusingly.
+    // The old credential is still valid at the vendor — the broker never revokes before a full place.
+    for (const w of writes) {
+      let status = await put(w.name, w.ciphertext);
+      if (status >= 400) status = await put(w.name, w.ciphertext);
+      if (status >= 400) {
+        let rolledBack = true;
+        for (const n of names) {
+          const del = await this.#http(`${GH_API}/repos/${repoPath}/actions/secrets/${encodeURIComponent(n)}`, {
+            method: "DELETE",
+            headers: auth,
+          });
+          if (del.status >= 400 && del.status !== 404) rolledBack = false;
+        }
+        throw new PairPlacementError(rolledBack ? "rolled-back" : "rollback-failed", status);
+      }
+    }
+  }
+}
+
+/**
+ * A two-value placement that could not be completed. `outcome` says what the destination holds:
+ * `rolled-back` (neither value), `rollback-failed` (unknown — needs attention) or
+ * `pair-shape-mismatch` (refused before any write). Never carries a value or a response body.
+ */
+export class PairPlacementError extends Error {
+  constructor(
+    readonly outcome: "rolled-back" | "rollback-failed" | "pair-shape-mismatch",
+    status?: number,
+  ) {
+    super(`pair placement failed: ${outcome}${status !== undefined ? ` (HTTP ${status})` : ""}`);
+    this.name = "PairPlacementError";
   }
 }

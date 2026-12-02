@@ -118,8 +118,8 @@ describe("isKnownStore / STORE_IDS", () => {
     expect(isKnownStore("")).toBe(false);
   });
 
-  it("lists exactly the three supported stores", () => {
-    expect([...STORE_IDS].sort()).toEqual(["cloudflare-pages", "file", "github-actions"]);
+  it("lists exactly the four supported stores", () => {
+    expect([...STORE_IDS].sort()).toEqual(["cloudflare-pages", "file", "github-actions", "keychain"]);
   });
 });
 

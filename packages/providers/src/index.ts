@@ -20,6 +20,14 @@ export {
   githubWorkflowDispatchHookFromEnv,
   type GithubWorkflowDispatchConfig,
 } from "./redeploy-hooks.js";
-export { GithubProvider, GithubActionsStore, makeAppJwt } from "./github.js";
+export { GithubProvider, GithubActionsStore, PairPlacementError, makeAppJwt } from "./github.js";
+export { CloudflareAccessProvider, type CloudflareAccessConfig } from "./cloudflare-access.js";
+export {
+  KeychainStore,
+  KeychainError,
+  defaultKeychainRunner,
+  type KeychainRunner,
+  type KeychainRunResult,
+} from "./keychain.js";
 export { SupabaseProvider } from "./supabase.js";
 export { LocalSecretProvider } from "./local-secret.js";

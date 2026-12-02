@@ -20,7 +20,7 @@ import { assertNotSelfLockout } from "./guard.js";
 import { KillSwitchEngagedError, NeverEngagedKillSwitch, type KillSwitch } from "./kill-switch.js";
 import { brokerDependencySet, effectiveNeverRotateNames } from "./manifest.js";
 import { assertRotatable, NeverRotateError } from "./never-rotate.js";
-import { NotWiredError, type Provider, type Store } from "./provider.js";
+import { NotWiredError, type MintedSecret, type Provider, type Store } from "./provider.js";
 import { InMemoryStateStore, type StateStore } from "./state-store.js";
 import type {
   PlaceTarget,
@@ -87,7 +87,33 @@ export interface BrokerConfig {
 }
 
 function describeTarget(t: PlaceTarget): string {
-  return `${t.store}:${t.repo ?? t.project ?? "-"}/${t.name}`;
+  const names = t.companionName !== undefined ? `${t.name}+${t.companionName}` : t.name;
+  return `${t.store}:${t.repo ?? t.project ?? t.service ?? "-"}/${names}`;
+}
+
+/**
+ * Thrown when a minted credential's shape and its destination disagree: a two-value credential with
+ * no `companionName` to receive the second value, or a `companionName` for a single-value credential.
+ * Placing either would leave half a pair behind, so the broker refuses before any store is touched.
+ */
+export class PairShapeError extends Error {
+  constructor() {
+    super("credential shape does not match the destination (companion value vs companionName)");
+    this.name = "PairShapeError";
+  }
+}
+
+function assertPairShape(target: PlaceTarget, secret: MintedSecret): void {
+  if ((secret.companion !== undefined) !== (target.companionName !== undefined)) throw new PairShapeError();
+}
+
+/** A freshly minted credential that is a DIFFERENT vendor-side object from `old` (safe to revoke
+ *  without touching the old one). Ephemeral providers carry no vendorRef and never qualify. */
+function distinctVendorRef(fresh: MintedSecret, old: SecretDescriptor | null): string | undefined {
+  const ref = fresh.descriptor.vendorRef;
+  if (ref === undefined) return undefined;
+  if (old !== null && (ref === old.vendorRef || (old.pendingRevoke ?? []).includes(ref))) return undefined;
+  return ref;
 }
 
 /** Map any thrown error to a safe, non-secret reason code — never the raw message. */
@@ -100,7 +126,25 @@ function classifyError(err: unknown): string {
   if (name === "DestinationDeniedError") return "destination-not-allow-listed";
   if (name === "SelfLockoutError") return "broker-dependency";
   if (name === "SecretNotFoundError") return "secret-not-found";
+  if (name === "AlreadyManagedError") return "already-managed";
+  if (name === "OldCredentialNotRevokedError") return "old-credential-not-revoked";
+  if (name === "PairShapeError") return "pair-shape-mismatch";
+  if (name === "PairPlacementError") return "pair-placement-failed";
   return "error";
+}
+
+class AlreadyManagedError extends Error {
+  constructor() {
+    super("a credential is already managed for this name and destination; rotate it instead");
+    this.name = "AlreadyManagedError";
+  }
+}
+
+class OldCredentialNotRevokedError extends Error {
+  constructor() {
+    super("new credential placed and verified, but the superseded credential could not be revoked");
+    this.name = "OldCredentialNotRevokedError";
+  }
 }
 
 class SecretNotFoundError extends Error {
@@ -224,7 +268,11 @@ export class Broker {
       const provider = this.#requireProvider(req.provider);
       const store = this.#requireStore(req.target.store);
 
-      const descriptor = this.#makeDescriptor(req);
+      const baseDescriptor = this.#makeDescriptor(req);
+      if (this.#secrets.get(baseDescriptor.id)?.vendorRef !== undefined) {
+        // Re-minting over a managed vendor credential would orphan the live one. Rotate it instead.
+        throw new AlreadyManagedError();
+      }
       const secret = await provider.mint({
         name: req.name,
         secretClass: req.secretClass,
@@ -234,13 +282,25 @@ export class Broker {
           ? { ephemeralTtlSeconds: req.ephemeralTtlSeconds }
           : {}),
       });
-      await store.place(req.target, secret);
-      // ADR 0004: some destinations aren't effective until an out-of-band step (Cloudflare Pages needs a
-      // redeploy). If the store declares `activate`, run it (trigger + await) BEFORE verify, so verify
-      // probes the consumer-visible state — never a false-fresh secret while the old deploy still serves.
-      if (store.activate) await store.activate(req.target);
-      const verified = await provider.verify(descriptor, secret);
-      if (!verified) throw new Error("verify probe failed");
+      const vendorRef = secret.descriptor.vendorRef;
+      const descriptor: SecretDescriptor =
+        vendorRef !== undefined ? { ...baseDescriptor, vendorRef } : baseDescriptor;
+      try {
+        assertPairShape(req.target, secret);
+        await store.place(req.target, secret);
+        // ADR 0004: some destinations aren't effective until an out-of-band step (Cloudflare Pages needs
+        // a redeploy). If the store declares `activate`, run it (trigger + await) BEFORE verify, so
+        // verify probes the consumer-visible state — never a false-fresh secret while the old deploy
+        // still serves.
+        if (store.activate) await store.activate(req.target);
+        const verified = await provider.verify(descriptor, secret);
+        if (!verified) throw new Error("verify probe failed");
+      } catch (err) {
+        // Compensate: a vendor-side credential minted for a placement that did not complete is an
+        // orphan nobody holds. Revoke it (story 0026) so a failure leaves neither value live anywhere.
+        await this.#revokeOrphan(provider, secret, null);
+        throw err;
+      }
 
       this.#secrets.set(descriptor.id, descriptor);
       if (req.rotateEveryMs !== undefined) {
@@ -300,14 +360,27 @@ export class Broker {
 
       const p = this.#requireProvider(descriptor.provider);
       if (action === "rotate") {
-        const secret = await p.rotate(descriptor);
-        const verified = await p.verify(descriptor, secret);
-        if (!verified) throw new Error("verify probe failed");
+        if (descriptor.vendorRef !== undefined) {
+          // A rotation that mints a NEW vendor-side credential (story 0026) must write it back to the
+          // destination before the old one dies. Re-assert the CURRENT allow-list first: de-listing a
+          // destination stops its next rotation (story 0018).
+          assertAllowed(descriptor.target, this.#manifest);
+          const store = this.#requireStore(descriptor.target.store);
+          const updated = await this.#rotateWithWriteBack(p, store, descriptor);
+          this.#secrets.set(secretId, updated);
+        } else {
+          const secret = await p.rotate(descriptor);
+          const verified = await p.verify(descriptor, secret);
+          if (!verified) throw new Error("verify probe failed");
+        }
         // Self-maintaining loop: advance this secret's next rotation from now.
         const sched = this.#schedule.get(secretId);
         if (sched !== undefined) sched.nextAt = this.#now() + sched.cadenceMs;
       } else {
         await p.revoke(descriptor);
+        for (const ref of descriptor.pendingRevoke ?? []) {
+          await p.revoke({ ...descriptor, vendorRef: ref, pendingRevoke: [] });
+        }
         this.#secrets.delete(secretId);
         this.#schedule.delete(secretId);
       }
@@ -337,6 +410,75 @@ export class Broker {
   }
 
   // ---- internals -----------------------------------------------------------
+
+  /**
+   * Rotation for a credential with a vendor-side identity (story 0026). The order is the safety
+   * property — the old credential stays valid until the new one is proven and in place:
+   *
+   *   1. mint a NEW credential (the old one is untouched)
+   *   2. verify the new credential works (before anything is written)
+   *   3. place it — the store writes both values of a pair, or neither
+   *   4. activate (if the store needs it) and verify again, against the placed state
+   *   5. only now revoke the OLD credential
+   *
+   * A failure at 1–4 revokes the NEW credential and leaves the old one valid. A failure at 5 leaves
+   * the new credential placed and working, records the old handle in `pendingRevoke` (retried on the
+   * next rotation), and reports `old-credential-not-revoked`.
+   */
+  async #rotateWithWriteBack(p: Provider, store: Store, old: SecretDescriptor): Promise<SecretDescriptor> {
+    const fresh = await p.rotate(old);
+    const freshRef = distinctVendorRef(fresh, old);
+    if (freshRef === undefined) {
+      // The provider re-used the old handle: revoking "the old one" would kill the new one. Refuse.
+      throw new Error("rotation did not produce a distinct credential");
+    }
+    const next: SecretDescriptor = { ...old, vendorRef: freshRef };
+    try {
+      assertPairShape(old.target, fresh);
+      if (!(await p.verify(next, fresh))) throw new Error("verify probe failed");
+      await store.place(old.target, fresh);
+      if (store.activate) {
+        await store.activate(old.target);
+        if (!(await p.verify(next, fresh))) throw new Error("verify probe failed");
+      }
+    } catch (err) {
+      await this.#revokeOrphan(p, fresh, old);
+      throw err;
+    }
+    // The new credential is placed and verified. Revoke the superseded ones — never before this line.
+    const stale = [old.vendorRef, ...(old.pendingRevoke ?? [])].filter((r): r is string => r !== undefined);
+    const stillPending: string[] = [];
+    for (const ref of stale) {
+      try {
+        await p.revoke({ ...old, vendorRef: ref, pendingRevoke: [] });
+      } catch {
+        stillPending.push(ref);
+      }
+    }
+    const { pendingRevoke: _drop, ...rest } = next;
+    const updated: SecretDescriptor = stillPending.length > 0 ? { ...rest, pendingRevoke: stillPending } : rest;
+    if (stillPending.length > 0) {
+      // Persist what IS true (the new pair is live) before reporting the failure to revoke, and advance
+      // the schedule so a stuck revoke does not mint a fresh credential on every tick.
+      this.#secrets.set(old.id, updated);
+      const sched = this.#schedule.get(old.id);
+      if (sched !== undefined) sched.nextAt = this.#now() + sched.cadenceMs;
+      this.#persist();
+      throw new OldCredentialNotRevokedError();
+    }
+    return updated;
+  }
+
+  /** Best-effort revoke of a freshly minted credential that never became live. Never touches `old`. */
+  async #revokeOrphan(p: Provider, fresh: MintedSecret, old: SecretDescriptor | null): Promise<void> {
+    const ref = distinctVendorRef(fresh, old);
+    if (ref === undefined) return;
+    try {
+      await p.revoke(fresh.descriptor);
+    } catch {
+      this.#alert("error", "orphan-revoke-failed", p.id, old?.id ?? "", old ? describeTarget(old.target) : "-");
+    }
+  }
 
   #requireProvider(id: ProviderId): Provider {
     const p = this.#providers.get(id);

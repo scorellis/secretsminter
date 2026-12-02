@@ -5,11 +5,19 @@
  * {@link MintedSecret}, which never crosses the tool boundary (see value-blind.ts).
  */
 
-export type ProviderId = "cloudflare" | "github" | "supabase" | "local";
+/**
+ * The ONE registry of provider ids. `ProviderId`, the MCP tool schema (`packages/mcp/src/server.ts`),
+ * the value-blind result whitelist (`value-blind.ts`) and the daemon's provider factories
+ * (`packages/daemon/src/build.ts`) all derive from this list, so adding a provider is one edit here
+ * plus one factory — a test asserts every surface agrees (story 0026).
+ */
+export const PROVIDER_IDS = ["cloudflare", "cloudflare-access", "github", "supabase", "local"] as const;
+
+export type ProviderId = (typeof PROVIDER_IDS)[number];
 
 export type SecretAction = "mint" | "place" | "rotate" | "revoke" | "verify" | "plan" | "status";
 
-export type StoreId = "github-actions" | "cloudflare-pages" | "file";
+export type StoreId = "github-actions" | "cloudflare-pages" | "file" | "keychain";
 
 /**
  * The *class* of a secret is orthogonal to its name. NEVER_ROTATE is enforced by name AND by
@@ -32,7 +40,16 @@ export interface PlaceTarget {
   readonly repo?: string; // github: "owner/name"
   readonly project?: string; // cloudflare pages / supabase project ref
   readonly environment?: string;
-  readonly name: string; // the secret's name at the destination
+  /** keychain: the generic-password item's service name (story 0028). */
+  readonly service?: string;
+  /** The secret's name at the destination (keychain: the item's account). */
+  readonly name: string;
+  /**
+   * Where the SECOND value of a two-value credential goes (story 0026) — e.g. an Access service
+   * token's client id, while `name` receives its client secret. Present if and only if the minted
+   * credential has a companion value; the allow-list must permit this name too (never implied).
+   */
+  readonly companionName?: string;
 }
 
 export interface SecretDescriptor {
@@ -42,6 +59,14 @@ export interface SecretDescriptor {
   readonly secretClass: SecretClass;
   readonly target: PlaceTarget;
   readonly scopes: readonly string[];
+  /**
+   * A value-free handle for the exact vendor-side credential (e.g. a Cloudflare Access service
+   * token's uuid), so revoke deletes THAT credential and rotation can revoke the superseded one.
+   * Never secret material.
+   */
+  readonly vendorRef?: string;
+  /** Vendor handles of superseded credentials whose revoke failed; retried on the next rotate. */
+  readonly pendingRevoke?: readonly string[];
 }
 
 /**
