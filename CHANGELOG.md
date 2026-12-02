@@ -6,6 +6,24 @@ publishes packages.
 
 ## [Unreleased]
 
+### Added — approval-click bootstrap (2026-12-02, story 0029, PARTIAL)
+
+secretsminter's own Cloudflare and GitHub permissions now arrive through the operator's approvals in
+the browser, never pasted values. Built and tested against fakes; **no live run yet**.
+
+- **`secretsminter connect cloudflare`** — OAuth authorization code + PKCE (S256) on a loopback
+  listener, scopes `access-service-token.write` and `offline_access` only; a wider grant is refused and
+  revoked. Access and refresh tokens go to the macOS keychain (service `secretsminter-bootstrap`).
+- **`secretsminter connect github --repo owner/name`** — the GitHub App Manifest flow (Secrets write,
+  Metadata read, private, no events); the code is converted in-process, the key goes to the keychain,
+  and the installation is verified through the API to reach exactly one repository.
+- **`connect status`, `disconnect [cloudflare|github]`** — value-free status; one command revokes at
+  both vendors and deletes the keychain items. CLI only, not MCP tools.
+- Approvals expire after `bootstrapApprovalHours` (new optional signed-manifest field, default 168).
+  The daemon wires the `cloudflare-access` provider and the GitHub provider + Actions store from the
+  value-free `connections.json` record plus the keychain when `.env` does not configure them.
+- The `keychain` store refuses any placement into the reserved `secretsminter-bootstrap` service.
+
 ### Added — Cloudflare Access service tokens + macOS Keychain store (2026-12-02, stories 0026 + 0028, PARTIAL)
 
 Built and unit-tested against fakes; **no live mint yet** — the first live run is the operator's

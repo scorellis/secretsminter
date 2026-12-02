@@ -1,12 +1,12 @@
 ---
 Story: 0029
-Status: active — NOT BUILT
+Status: PARTIAL — BUILT 2026-12-02, unit-tested against fakes; live run pending the operator's clicks
 ---
 
 # 0029 — secretsminter gets its own starting permissions through approval clicks, never pasted values
 
 **Story**: 0029
-**Type**: feature · **Status**: active — NOT BUILT
+**Type**: feature · **Status**: PARTIAL — built and tested against fakes; no live run yet
 **Tracking issue**: [scorellis/secretsminter#5](https://github.com/scorellis/secretsminter/issues/5). The issue number (5) already names an older story, so the story number is the next free one, 0029; the issue is the link between the two.
 **Raised by**: the maintainer (owner), 2026-12-02. He is opposed to humans handling tokens at all.
 **Cross-refs**: [0026](0026-cloudflare-access-service-token.md) (the provider that needs the Cloudflare credential) · [0027](0027-cloudflare-api-token-provider.md) · [0028](0028-macos-keychain-store.md) (where the credentials will live) · [`USING.md`](../USING.md) section 8.1 steps 2 and 3 (what this replaces) · secretsminter PRs #3 and #4 (the stack this builds on) · PasadoDocs #2509 (the updater that consumes the minted token) and PasadoDocs #2167 (the updater access token)
@@ -28,9 +28,17 @@ The operator's role shrinks to two **Approve** clicks. His approval of each logi
 1. **Cloudflare — OAuth authorization, like `wrangler login`.** The operator clicks Approve on Cloudflare's consent page. The resulting credential goes straight to secretsminter, scoped to **Access: Service Tokens → Edit** on the PasadoDocs account only.
 2. **GitHub — the GitHub App Manifest flow.** The operator clicks Create on GitHub's page. GitHub hands the app id and private key straight to secretsminter. Permission is **Secrets: Read and write**, installed only on `scorellis/PasadoDocs`.
 
-## FIRST TASK — open question: can Cloudflare's OAuth grant the Access service-tokens permission?
+## FIRST TASK — answered: Cloudflare's OAuth can grant the Access service-tokens permission
 
-**Status: UNVERIFIED. Research 2026-12-02 found it plausible but not confirmed.**
+**Answered 2026-12-02 (issue #5):** `GET /client/v4/oauth/scopes` (408 scopes) includes
+`access-service-token.write` ("Access: Service Tokens Write") and `access-service-token.read`. No
+fallback is needed. The endpoints were confirmed from
+`https://dash.cloudflare.com/.well-known/openid-configuration` and
+<https://developers.cloudflare.com/fundamentals/oauth/integrate-with-cloudflare/>: authorize
+`https://dash.cloudflare.com/oauth2/auth`, token `.../oauth2/token`, revoke `.../oauth2/revoke`; S256
+PKCE, token auth method `none`, and the `offline_access` scope are all listed as supported.
+
+The research that preceded the answer is kept below.
 
 What was found (Cloudflare developer documentation):
 
@@ -55,11 +63,33 @@ What was found (Cloudflare developer documentation):
 
 ## Tasks
 
-- [ ] **Task 1: settle the Cloudflare scope question** (above). Record the answer and source in this file.
-- [ ] Failing tests first, with the browser, the vendor endpoints and the keychain all behind injectable fakes: a spoofed redirect host is refused; no stored or logged string contains a credential; an expired approval is refused; revoke removes every item.
-- [ ] Cloudflare OAuth flow (authorization code with PKCE, loopback redirect), credential into the keychain.
-- [ ] GitHub App Manifest flow (manifest with only Secrets read/write, conversion code exchanged inside the daemon), app id and private key into the keychain, install-scope check for `scorellis/PasadoDocs` only.
-- [ ] Teach the Cloudflare Access provider (0026) and the GitHub store to read these credentials from the keychain instead of the `.env` variables.
-- [ ] The revoke command and expiry.
-- [ ] Rewrite `USING.md` 8.1 steps 2 and 3 as the two-click flow. Remove the paste-into-`.env` steps.
-- [ ] **Live:** one real run, both Approve clicks, then one live mint (0026) using only keychain-held credentials. Then flip to DONE.
+- [x] **Task 1: settle the Cloudflare scope question** (above).
+- [x] Tests against injectable fakes for the browser, the loopback listener, both vendors' endpoints and the keychain (`packages/providers/test/connect-cloudflare.test.ts`, `connect-github.test.ts`, `packages/daemon/test/connect.test.ts`): a callback addressed to another host, or carrying the wrong `state`, stops the flow; the browser opener refuses anything but https `dash.cloudflare.com` / `github.com` (and its own loopback page); no record, printed line, browser page or error contains a credential; an expired approval is refused at use; a wider grant is refused and revoked; a wider installation is refused and uninstalled; disconnect removes every item. (Written alongside the code, not strictly before it.)
+- [x] Cloudflare OAuth flow — `packages/providers/src/connect-cloudflare.ts`: authorization code + PKCE S256, loopback `http://127.0.0.1:8977/cloudflare/callback`, scopes `access-service-token.write` + `offline_access` only, refresh with rotation write-back.
+- [x] GitHub App Manifest flow — `packages/providers/src/connect-github.ts`: manifest with `secrets: write`, `metadata: read`, private, no events; code converted in-process; client secret and webhook secret dropped unread; installation verified through the API (this app, the repo's owner, selected repositories, exactly one repository, no extra permission).
+- [x] The Cloudflare Access provider and the GitHub provider + Actions store read these credentials from the keychain (`packages/daemon/src/connect.ts` `connectedProviders`, wired in `build.ts`); the `.env` route remains for hosts without a keychain and wins when both are set.
+- [x] `secretsminter disconnect` (revoke at both vendors, delete keychain items, clear the record) and expiry (`bootstrapApprovalHours` in the signed manifest, default 168h). CLI only, deliberately not MCP tools (ADR 0005: an agent must not start, widen or sever the broker's own authority).
+- [x] `USING.md` 8.1 steps 2 and 3 rewritten as the click flow.
+- [ ] **Live:** one real run, both approvals, then one live mint (0026) using only keychain-held credentials. Then flip to DONE.
+
+## What still needs a human beyond a click
+
+- **Registering the Cloudflare OAuth client, once.** Cloudflare's API can create an OAuth client
+  (`POST /accounts/{id}/oauth_clients`), but only with a token holding "OAuth Clients Write", which is
+  exactly the hand-made token this story removes; no prefilled dashboard link for the form is known. So
+  the operator fills one dashboard form (name, redirect URL, public/PKCE, one scope) and passes the
+  client's id once with `--client-id`. That id is a public identifier for a client with no secret; it
+  is not a credential.
+- **GitHub's install page needs a repository choice** ("Only select repositories → scorellis/PasadoDocs")
+  before the Install click; GitHub offers no way for the app to preselect it that this build relies on.
+  A wrong choice is caught and undone, not trusted.
+- **Deleting the GitHub App registration** after `disconnect` is one click on the page the command
+  prints; GitHub has no API for it. Without its installation and key the registration reaches nothing.
+
+## Untested live
+
+Both flows end to end; Cloudflare accepting an `http://127.0.0.1` redirect for a private client; the
+token response's lifetimes and refresh-token rotation; `GET /accounts` answering to a token with only
+these scopes (fallback: `--account-id`); GitHub accepting `http://127.0.0.1` redirect and setup URLs
+and returning `state` on the setup redirect (the build does not depend on it: the installation is
+verified through the API); a 2048-bit key fitting the keychain's stdin route.

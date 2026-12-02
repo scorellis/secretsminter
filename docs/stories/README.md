@@ -33,7 +33,7 @@ tested code behind it; everything else says `NOT BUILT`. A capability is never c
 | [0026](0026-cloudflare-access-service-token.md) | Cloudflare Access service tokens: mint, place two values at GitHub, keychain store, rotation write-back | **PARTIAL — BUILT 2026-12-02, unit-tested; live mint pending the operator** |
 | [0027](0027-cloudflare-api-token-provider.md) | Cloudflare API-token provider: mint custom-scoped tokens (policies), rotate, revoke; manifest-permitted scope sets | **active — NOT BUILT** |
 | [0028](0028-macos-keychain-store.md) | macOS Keychain store: place a minted secret into the login keychain (no value in argv), overwrite-on-rotate | **PARTIAL — BUILT 2026-12-02, unit-tested + dummy-value live check; first real placement pending** |
-| [0029](0029-approval-click-bootstrap.md) | Approval-click bootstrap: secretsminter's own Cloudflare and GitHub permissions arrive by OAuth / App Manifest approvals, never pasted values; keychain-held, expiring, revocable | **active — NOT BUILT** |
+| [0029](0029-approval-click-bootstrap.md) | Approval-click bootstrap: secretsminter's own Cloudflare and GitHub permissions arrive by OAuth / App Manifest approvals, never pasted values; keychain-held, expiring, revocable | **PARTIAL — BUILT 2026-12-02, unit-tested against fakes; live run pending the operator's clicks** |
 
 **Roadmap:** every control that can be built without live credentials is now **done** — the MCP server
 serves (0002), the signed manifest + allow-list are enforced (0006), the out-of-band approval + fail-

@@ -47,8 +47,10 @@ export type HttpFn = (
 
 export interface CloudflareAccessConfig {
   readonly accountId: string;
-  /** Bootstrap API token VALUE, scoped to "Access: Service Tokens Write" on this account only. */
-  readonly apiToken: string;
+  /** Bootstrap credential, scoped to "Access: Service Tokens Write" on this account only: either an
+   *  API token VALUE (the `.env` route), or a function that yields a current OAuth access token from
+   *  the keychain (story 0029's `connect cloudflare` route; it refreshes and enforces expiry). */
+  readonly apiToken: string | (() => Promise<string>);
   /** An https URL behind the Access gate that returns 2xx to a valid service token. */
   readonly verifyUrl: string;
   /** Token lifetime in Cloudflare's format (`8760h`, `720h`, ...). Default 8760h. */
@@ -80,7 +82,7 @@ interface CreateResponse {
 export class CloudflareAccessProvider implements Provider {
   readonly id = "cloudflare-access" as const;
   readonly #accountId: string;
-  readonly #apiToken: string;
+  readonly #apiToken: string | (() => Promise<string>);
   readonly #verifyUrl: string;
   readonly #duration: string;
   readonly #http: HttpFn;
@@ -129,8 +131,9 @@ export class CloudflareAccessProvider implements Provider {
     });
   }
 
-  #auth(): Record<string, string> {
-    return { "Content-Type": "application/json", Authorization: `Bearer ${this.#apiToken}` };
+  async #auth(): Promise<Record<string, string>> {
+    const token = typeof this.#apiToken === "string" ? this.#apiToken : await this.#apiToken();
+    return { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
   }
 
   async mint(input: MintInput): Promise<MintedSecret> {
@@ -143,7 +146,7 @@ export class CloudflareAccessProvider implements Provider {
     // not be unique, so during a rotation the old and new token briefly share it; the id tells them apart.
     const res = await this.#http(`${CF_API}/accounts/${this.#accountId}/access/service_tokens`, {
       method: "POST",
-      headers: this.#auth(),
+      headers: await this.#auth(),
       body: JSON.stringify({ name: input.name, duration: this.#duration }),
     });
     // Never surface the body — on success it holds the client secret.
@@ -196,7 +199,7 @@ export class CloudflareAccessProvider implements Provider {
     }
     const res = await this.#http(
       `${CF_API}/accounts/${this.#accountId}/access/service_tokens/${ref}`,
-      { method: "DELETE", headers: this.#auth() },
+      { method: "DELETE", headers: await this.#auth() },
     );
     if (res.status >= 400 && res.status !== 404) {
       throw new Error(`cloudflare-access delete failed (HTTP ${res.status})`);
