@@ -138,6 +138,7 @@ nothing standing for you to rotate later.
 | --- | --- | --- | --- | --- |
 | **Cloudflare** | An R2/Pages API token scoped to the allow-listed bucket/project | `Object Read & Write` on **only** the named bucket (not "all buckets"); Pages edit on the named project | **Yes — prefer R2 Temporary Credentials** where a consumer can fetch at use-time; the broker mints short-lived R2 creds that self-expire (live-verified, [0003](stories/0003-cloudflare-provider-live.md)) | `SECRETSMINTER_CF_ACCOUNT_ID`, `SECRETSMINTER_CF_BUCKET`, `SECRETSMINTER_CF_API_TOKEN`, `SECRETSMINTER_CF_PARENT_ACCESS_KEY_ID` |
 | **GitHub** | **Prefer the GitHub App** (installed only on allow-listed repos); a fine-grained PAT is the fallback | App: least install scope for the repos you target (e.g. Actions secrets read/write); PAT fallback: repo-scoped, fine-grained, Actions secrets only | **Yes — the App.** secretsminter mints short-lived **installation tokens** itself, value-blind. Prefer this over any standing PAT | App: `SECRETSMINTER_GH_APP_ID`, `SECRETSMINTER_GH_INSTALLATION_ID`, `SECRETSMINTER_GH_PRIVATE_KEY` |
+| **Cloudflare Access** (built, not yet live — [0026](stories/0026-cloudflare-access-service-token.md)) | An account API token that can create and delete Access service tokens | **Access: Service Tokens → Edit** (API name `Access: Service Tokens Write`) on the one account, nothing else | No — a service token lives for its `duration` (default 8760h); rotate it on a cadence. See section 8 | `SECRETSMINTER_CF_ACCOUNT_ID`, `SECRETSMINTER_CF_ACCESS_API_TOKEN`, `SECRETSMINTER_CF_ACCESS_VERIFY_URL`, optional `SECRETSMINTER_CF_ACCESS_DURATION` |
 | **Supabase** | A Management API PAT scoped to one project | Single project ref only; use the new publishable/secret key model for issued keys (publishable = client-safe; secret = never shared) | No first-class ephemeral Management token today — treat the PAT as a one-time, project-scoped grant and rotate out-of-band | `SECRETSMINTER_SB_PROJECT_REF`, `SECRETSMINTER_SB_PAT` |
 
 Each of these is a **one-time** grant. Record it in the crown-jewel inventory; rotate it from the account
@@ -197,6 +198,7 @@ SECRETSMINTER_AUDIT_LOG=./.secretsminter/audit.log
 # SECRETSMINTER_CF_ACCOUNT_ID=... ; SECRETSMINTER_CF_BUCKET=... ; SECRETSMINTER_CF_API_TOKEN=... ; SECRETSMINTER_CF_PARENT_ACCESS_KEY_ID=...
 # SECRETSMINTER_GH_APP_ID=... ; SECRETSMINTER_GH_INSTALLATION_ID=... ; SECRETSMINTER_GH_PRIVATE_KEY="-----BEGIN...\n...\n-----END..."
 # SECRETSMINTER_SB_PROJECT_REF=... ; SECRETSMINTER_SB_PAT=...
+# SECRETSMINTER_CF_ACCESS_API_TOKEN=... ; SECRETSMINTER_CF_ACCESS_VERIFY_URL=https://... (section 8)
 ```
 
 The daemon reads `--env-file` and sets each `KEY=VALUE` into the environment **only if not already set**
@@ -356,3 +358,101 @@ independent security review signs off.**
 [`AI_REVIEW.md`](../AI_REVIEW.md) · [`CONTRIBUTING.md`](../CONTRIBUTING.md) ·
 [`MANUAL-STEPS.md`](MANUAL-STEPS.md) · the [story ledger](stories/) — including
 [0021](stories/0021-direct-upload-redeploy.md) and [0023](stories/0023-init-and-allow-cli.md).
+
+## 8. Cloudflare Access service tokens — first run (PasadoDocs updater)
+
+> **Honest status:** built and unit-tested against fakes
+> ([0026](stories/0026-cloudflare-access-service-token.md), [0028](stories/0028-macos-keychain-store.md)),
+> **not yet run against live Cloudflare or GitHub.** The steps below are that first live run. The two
+> stories flip to DONE only after it succeeds.
+
+An Access service token is two values: a client id and a client secret. A non-browser client (here,
+PasadoDocs' desktop updater) sends them as `CF-Access-Client-Id` and `CF-Access-Client-Secret` to pass
+the Access login gate on `pasadodocs.com/updates/*`. secretsminter mints the token, writes both values to
+their destination, and returns only `{ ok, provider, action, secret_id, placed_at }`. Nobody sees the
+secret: Cloudflare shows it once, to the broker, which seals it straight into GitHub or the keychain.
+
+**The names the PasadoDocs side reads** (its PR #2509) — use exactly these:
+
+| Where | Name |
+| --- | --- |
+| Service token name | `pasadodocs-updater` |
+| GitHub Actions secrets on `scorellis/PasadoDocs` | `PASADO_UPDATER_CF_ACCESS_CLIENT_ID`, `PASADO_UPDATER_CF_ACCESS_CLIENT_SECRET` |
+| macOS keychain | service `pasado-updater-cf-access`, accounts `client-id` and `client-secret` |
+
+### 8.1 One-time setup (you, out-of-band)
+
+1. **The Access policy must admit a new token without an edit.** On the Access application that covers
+   `pasadodocs.com/updates/*`, add a policy with action **Service Auth** and include **Any Access Service
+   Token**. A policy that names one specific token would refuse every newly minted token: the first
+   mint's verify would fail (and secretsminter would delete that token), and so would every rotation.
+2. **Cloudflare bootstrap.** Dashboard → My Profile → API Tokens → Create Custom Token. Permission:
+   **Account → Access: Service Tokens → Edit**. Account resources: only the PasadoDocs account. Nothing
+   else. Type the token value **into `./.secretsminter/.env` yourself**, never into a chat:
+   ```bash
+   SECRETSMINTER_CF_ACCOUNT_ID=<the account id>
+   SECRETSMINTER_CF_ACCESS_API_TOKEN=<the token you just created>
+   # A URL behind the gate that answers 2xx to a valid token — the updater's manifest is the natural choice.
+   SECRETSMINTER_CF_ACCESS_VERIFY_URL=https://pasadodocs.com/updates/<a file that exists>
+   # optional; default 8760h (one year)
+   # SECRETSMINTER_CF_ACCESS_DURATION=8760h
+   ```
+3. **GitHub bootstrap** (for the GitHub pair). A GitHub App with repository permission **Secrets: Read
+   and write** (Metadata: read is added automatically), installed **only** on `scorellis/PasadoDocs`.
+   Put `SECRETSMINTER_GH_APP_ID`, `SECRETSMINTER_GH_INSTALLATION_ID` and `SECRETSMINTER_GH_PRIVATE_KEY`
+   in the same `.env` (section 4). Secrets write covers both the writes and the rollback deletes.
+4. **The keychain pair needs the daemon running on your Mac**, as you, with the login keychain unlocked.
+   The `keychain` store is registered only on macOS (not in the Docker image).
+5. **Allow-list the four names** (each half of a pair is allowed on its own; neither implies the other):
+   ```bash
+   node packages/daemon/dist/cli.js allow --store github-actions --repo scorellis/PasadoDocs --name PASADO_UPDATER_CF_ACCESS_CLIENT_ID
+   node packages/daemon/dist/cli.js allow --store github-actions --repo scorellis/PasadoDocs --name PASADO_UPDATER_CF_ACCESS_CLIENT_SECRET
+   node packages/daemon/dist/cli.js allow --store keychain --service pasado-updater-cf-access --name client-id
+   node packages/daemon/dist/cli.js allow --store keychain --service pasado-updater-cf-access --name client-secret
+   ```
+6. Restart the MCP server (section 5) so the daemon reads the new `.env` and manifest.
+
+### 8.2 Dry run, approve, mint (through the MCP tools)
+
+1. **`plan`** — expect `"allowed": true`, `"reason": "would-mint-and-place"`:
+   ```json
+   { "provider": "cloudflare-access", "name": "pasadodocs-updater", "secretClass": "api-token",
+     "target": { "store": "github-actions", "repo": "scorellis/PasadoDocs",
+                 "name": "PASADO_UPDATER_CF_ACCESS_CLIENT_SECRET",
+                 "companionName": "PASADO_UPDATER_CF_ACCESS_CLIENT_ID" } }
+   ```
+2. **Approve that exact action, out-of-band.** Its action hash is
+   `50c6a97cb5f23626e4ddfe67bafbc4210dbf084af8dd30a665fc97b22536e29d` (a unit test pins it). Arm it for
+   15 minutes:
+   ```bash
+   node -e 'const f="./.secretsminter/approvals.json",fs=require("fs");const a=JSON.parse(fs.readFileSync(f,"utf8"));a.push({actionHash:"50c6a97cb5f23626e4ddfe67bafbc4210dbf084af8dd30a665fc97b22536e29d",expiresAtEpochMs:Date.now()+15*60e3});fs.writeFileSync(f,JSON.stringify(a,null,2))'
+   ```
+3. **`mint_and_place`** with the same arguments as the `plan`. On success it returns `ok: true` and a
+   `secret_id` — note it for rotation. It mints the token, checks it against the gated URL, seals both
+   values into the two GitHub secrets, and verifies again. On any failure it deletes the new token, and
+   a half-written GitHub pair is deleted rather than left mismatched.
+4. **Check without seeing:** `gh secret list -R scorellis/PasadoDocs` shows both names with a fresh
+   date (GitHub never shows the values).
+
+**The keychain pair** is a second token for your local builds, revocable on its own. Same steps with
+this target (action hash `f45fadb104cd227a68718416e8eada39cb906d7c7a0f8e135608593ff1dd399d`):
+```json
+{ "provider": "cloudflare-access", "name": "pasadodocs-updater", "secretClass": "api-token",
+  "target": { "store": "keychain", "service": "pasado-updater-cf-access",
+              "name": "client-secret", "companionName": "client-id" } }
+```
+Check without seeing: `security find-generic-password -s pasado-updater-cf-access -a client-id` (no
+`-w`, so it prints the item's attributes, not the value).
+
+### 8.3 Rotation
+
+Call **`rotate`** with the `secret_id`. Approve it first; its hash binds the action, provider and id:
+```bash
+node --input-type=module -e 'import("./packages/core/dist/index.js").then(c=>console.log(c.actionHash({action:"rotate",provider:"cloudflare-access",secretId:process.argv[1]})))' <secret_id>
+```
+Rotation mints a **new** token, verifies it against the gate, writes both values, and only then deletes
+the old token. If anything before that last step fails, the new token is deleted and the old one keeps
+working. If deleting the old token fails, the new pair stays in place and the old token is retried on
+the next rotation (`reason: old-credential-not-revoked`). Cloudflare's own rotate endpoint is not used:
+it retires the old secret before the new one is in place.
+

@@ -21,6 +21,7 @@ import {
   NeverEngagedKillSwitch,
   NullAlertSink,
   verifyAndLoadManifest,
+  PROVIDER_IDS,
   type AlertSink,
   type ApprovalGate,
   type AuditSink,
@@ -33,11 +34,13 @@ import {
   type StoreId,
 } from "@secretsminter/core";
 import {
+  CloudflareAccessProvider,
   CloudflarePagesStore,
   CloudflareProvider,
   GithubActionsStore,
   GithubProvider,
   githubWorkflowDispatchHookFromEnv,
+  KeychainStore,
   LocalSecretProvider,
   SupabaseProvider,
 } from "@secretsminter/providers";
@@ -47,11 +50,31 @@ export interface DaemonIo {
   /** File contents, or null if absent. */
   readText(path: string): string | null;
   env: Record<string, string | undefined>;
+  /** The OS (`process.platform`); the keychain store registers only on "darwin". */
+  platform?: string;
 }
 
 export const defaultIo: DaemonIo = {
   readText: (p) => (existsSync(p) ? readFileSync(p, "utf8") : null),
   env: process.env,
+  platform: process.platform,
+};
+
+/**
+ * One factory per provider id. Typed as a total `Record<ProviderId, …>`, so adding an id to
+ * `PROVIDER_IDS` without a factory here fails to compile (story 0026 — one registry, no fourth literal).
+ * A factory throws when its bootstrap env is absent; the provider is then skipped.
+ */
+export const PROVIDER_FACTORIES: Readonly<
+  Record<ProviderId, (env: Record<string, string | undefined>) => Provider>
+> = {
+  cloudflare: (env) => CloudflareProvider.fromEnv(env),
+  "cloudflare-access": (env) => CloudflareAccessProvider.fromEnv(env),
+  github: (env) => GithubProvider.fromEnv(env),
+  supabase: (env) => SupabaseProvider.fromEnv(env),
+  // The local random-secret provider needs no bootstrap credential (story 0020): `fromEnv` never
+  // throws, so it is always available for minting app secrets.
+  local: (env) => LocalSecretProvider.fromEnv(env),
 };
 
 const EMPTY_MANIFEST: Manifest = { version: 1, allow: [] };
@@ -87,12 +110,7 @@ export function buildBroker(config: DaemonConfig, io: DaemonIo = defaultIo): Ass
       /* not configured — skip */
     }
   };
-  tryProvider("cloudflare", () => CloudflareProvider.fromEnv(io.env));
-  tryProvider("github", () => GithubProvider.fromEnv(io.env));
-  tryProvider("supabase", () => SupabaseProvider.fromEnv(io.env));
-  // The local random-secret provider needs no bootstrap credential (story 0020), so it registers
-  // unconditionally — `fromEnv` never throws, making it always available for minting app secrets.
-  tryProvider("local", () => LocalSecretProvider.fromEnv(io.env));
+  for (const id of PROVIDER_IDS) tryProvider(id, () => PROVIDER_FACTORIES[id](io.env));
 
   // Stores — a GitHub Actions store if the GitHub provider is configured (it supplies the auth token).
   const stores = new Map<StoreId, Store>();
@@ -116,6 +134,11 @@ export function buildBroker(config: DaemonConfig, io: DaemonIo = defaultIo): Ass
     );
   } catch {
     /* not configured — skip, same as the providers above */
+  }
+
+  // macOS Keychain store (story 0028) — only when the daemon runs on a Mac, as the logged-in user.
+  if ((io.platform ?? process.platform) === "darwin") {
+    stores.set("keychain", new KeychainStore({ platform: "darwin" }));
   }
 
   const approvals: ApprovalGate = config.approvalsPath

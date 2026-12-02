@@ -34,6 +34,9 @@ export interface MintedSecret {
   /** Extra material some providers return (e.g. an R2 sessionToken for temporary credentials).
    *  Also wrapped — a sessionToken is a secret. */
   readonly extra?: Readonly<Record<string, SecretValue>>;
+  /** The second value of a two-value credential (e.g. an Access service token's client id). Placed
+   *  at `target.companionName`; a store writes both values or neither (story 0026). */
+  readonly companion?: SecretValue;
   /** ISO-8601; present for ephemeral credentials that self-expire. */
   readonly expiresAt?: string;
 }

@@ -24,7 +24,7 @@ export class ManifestError extends Error {
 }
 
 /** The known destination stores — the single source of truth for store-id validation. */
-export const STORE_IDS: readonly StoreId[] = ["github-actions", "cloudflare-pages", "file"];
+export const STORE_IDS: readonly StoreId[] = ["github-actions", "cloudflare-pages", "file", "keychain"];
 
 const VALID_STORES: ReadonlySet<StoreId> = new Set<StoreId>(STORE_IDS);
 
@@ -45,7 +45,7 @@ function validateEntry(raw: unknown, i: number): AllowlistEntry {
   if (typeof e["store"] !== "string" || !VALID_STORES.has(e["store"] as StoreId)) {
     throw new ManifestError(`allow[${i}].store is not a known store`);
   }
-  for (const k of ["repo", "project", "environment", "namePattern"]) {
+  for (const k of ["repo", "project", "environment", "service", "namePattern"]) {
     if (e[k] !== undefined && typeof e[k] !== "string") {
       throw new ManifestError(`allow[${i}].${k} must be a string when present`);
     }
@@ -57,6 +57,7 @@ function validateEntry(raw: unknown, i: number): AllowlistEntry {
   if (typeof e["repo"] === "string") entry.repo = e["repo"];
   if (typeof e["project"] === "string") entry.project = e["project"];
   if (typeof e["environment"] === "string") entry.environment = e["environment"];
+  if (typeof e["service"] === "string") entry.service = e["service"];
   if (typeof e["namePattern"] === "string") entry.namePattern = e["namePattern"];
   return entry as AllowlistEntry;
 }

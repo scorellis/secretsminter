@@ -86,6 +86,9 @@ secret manager, never on disk, never logged, and rotated out-of-band by a human/
 - **GitHub** — the App private key (installation tokens are derived from it), the App installed only on
   allow-listed repos.
 - **Supabase** — the Management API Personal Access Token, scoped to a single project.
+- **Cloudflare Access** (story 0026) — an account API token scoped to **Access: Service Tokens Write**
+  only (dashboard: Account → Access: Service Tokens → Edit). It can create and delete service tokens,
+  not change Access applications or policies.
 
 > **Operator note — your editor can leak these even though the broker won't.** Bootstrap creds placed in
 > a local `.env` are gitignored, but `.gitignore` does not stop an AI-enabled IDE from injecting the

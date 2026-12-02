@@ -11,7 +11,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { Broker } from "@secretsminter/core";
 import { createServer } from "./server.js";
 
-export { createServer } from "./server.js";
+export { createServer, MCP_PROVIDER_IDS, MCP_STORE_IDS } from "./server.js";
 export { TOOLS, TOOL_NAMES, type ToolSpec, type ToolMutation } from "./tools.js";
 
 /** Build the MCP server for a broker and serve it over stdio (blocks). Used by the daemon. */

@@ -16,7 +16,9 @@
  */
 
 import { exposeMaterial, type SecretValue } from "./secret-value.js";
-import type { SecretAction, ToolResult } from "./types.js";
+import { PROVIDER_IDS, type ProviderId, type SecretAction, type ToolResult } from "./types.js";
+
+const KNOWN_PROVIDERS: ReadonlySet<string> = new Set<string>(PROVIDER_IDS);
 
 export const TOOL_RESULT_FIELDS = ["ok", "provider", "action", "secret_id", "placed_at"] as const;
 
@@ -47,10 +49,7 @@ export function whitelistSerialize(raw: Record<string, unknown>): ToolResult {
   const placedAt = raw["placed_at"];
   return {
     ok: raw["ok"] === true,
-    provider:
-      provider === "cloudflare" || provider === "github" || provider === "supabase" || provider === "local"
-        ? provider
-        : null,
+    provider: typeof provider === "string" && KNOWN_PROVIDERS.has(provider) ? (provider as ProviderId) : null,
     // Positive whitelist for the enum too: an unrecognized action never passes through — it falls
     // back to the read-only "status" rather than being emitted verbatim.
     action:

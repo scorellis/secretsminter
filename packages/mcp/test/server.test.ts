@@ -140,3 +140,34 @@ describe("MCP server refuses through the stack (empty allow-list + deny-all)", (
     expect(body.reason).toBe("destination-not-allow-listed");
   });
 });
+
+describe("story 0026 — the documented approval hash for the PasadoDocs updater pair", () => {
+  it("an MCP mint_and_place of the pair asks the gate for exactly the hash USING.md documents", async () => {
+    const seen: string[] = [];
+    const target = {
+      store: "github-actions" as const,
+      repo: "scorellis/PasadoDocs",
+      name: "PASADO_UPDATER_CF_ACCESS_CLIENT_SECRET",
+      companionName: "PASADO_UPDATER_CF_ACCESS_CLIENT_ID",
+    };
+    const broker = new Broker({
+      manifest: {
+        version: 1,
+        allow: [
+          { store: "github-actions", repo: "scorellis/PasadoDocs", namePattern: "PASADO_UPDATER_CF_ACCESS_CLIENT_*" },
+        ],
+      },
+      providers: new Map<ProviderId, Provider>([["cloudflare-access", new FakeProvider("cloudflare-access")]]),
+      stores: new Map<StoreId, Store>([["github-actions", new FakeStore()]]),
+      approvals: { check: (h) => (seen.push(h), false) },
+    });
+    const client = await connectClient(broker);
+    const res = await client.callTool({
+      name: "mint_and_place",
+      // Keys deliberately out of schema order: the hash must not depend on how the agent orders them.
+      arguments: { secretClass: "api-token", target: { companionName: target.companionName, name: target.name, repo: target.repo, store: target.store }, name: "pasadodocs-updater", provider: "cloudflare-access" },
+    });
+    expect(res.isError).toBe(true); // denied: the gate approved nothing
+    expect(seen).toEqual(["50c6a97cb5f23626e4ddfe67bafbc4210dbf084af8dd30a665fc97b22536e29d"]);
+  });
+});

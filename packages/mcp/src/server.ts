@@ -11,18 +11,27 @@
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { Broker, MintAndPlaceRequest } from "@secretsminter/core";
+import { PROVIDER_IDS, STORE_IDS, type Broker, type MintAndPlaceRequest, type ProviderId, type StoreId } from "@secretsminter/core";
 import { z } from "zod";
 
 const SERVER_INFO = { name: "secretsminter", version: "0.1.0" } as const;
 
 const placeTargetShape = {
-  store: z.enum(["github-actions", "cloudflare-pages", "file"]),
+  store: z.enum(STORE_IDS as unknown as [StoreId, ...StoreId[]]),
   repo: z.string().optional(),
   project: z.string().optional(),
   environment: z.string().optional(),
+  /** keychain: the item's service name. */
+  service: z.string().optional(),
   name: z.string(),
+  /** Where a two-value credential's second value goes (e.g. an Access client id). */
+  companionName: z.string().optional(),
 };
+
+/** The provider ids the tool schema accepts — derived from the core registry, never re-typed. */
+export const MCP_PROVIDER_IDS: readonly ProviderId[] = PROVIDER_IDS;
+/** The store ids the tool schema accepts — derived from the core registry, never re-typed. */
+export const MCP_STORE_IDS: readonly StoreId[] = STORE_IDS;
 
 const secretClassEnum = z.enum([
   "api-token",
@@ -33,7 +42,7 @@ const secretClassEnum = z.enum([
 ]);
 
 const mintShape = {
-  provider: z.enum(["cloudflare", "github", "supabase", "local"]),
+  provider: z.enum(PROVIDER_IDS),
   name: z.string(),
   secretClass: secretClassEnum,
   target: z.object(placeTargetShape),

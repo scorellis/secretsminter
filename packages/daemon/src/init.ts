@@ -230,7 +230,7 @@ export function runInit(
   ];
   const nextSteps = [
     `Keep ${p.key} (the signing key / trust root) and ${p.env} (provider creds) OUT of git.`,
-    `Add a destination:  secretsminter allow --store <id> [--repo owner/name] [--project p] [--env e] [--name <pattern>]${dir === DEFAULT_DIR ? "" : ` --dir ${dir}`}`,
+    `Add a destination:  secretsminter allow --store <id> [--repo owner/name] [--project p] [--env e] [--service s] [--name <pattern>]${dir === DEFAULT_DIR ? "" : ` --dir ${dir}`}`,
     `Add provider bootstraps (e.g. SECRETSMINTER_CF_ACCOUNT_ID=...) to ${p.env} — the SECRETSMINTER_* paths are already there.`,
     `Register the MCP server with the 'claude mcp add' line above (or the .mcp.json snippet), then RELOAD the client.`,
     `Mutating tools (mint_and_place) require an out-of-band approval to be armed first.`,
@@ -254,6 +254,8 @@ export interface AllowArgs {
   readonly project?: string;
   /** `--env` maps to the manifest's `environment` field. */
   readonly environment?: string;
+  /** `--service` (keychain store) maps to the manifest's `service` field. */
+  readonly service?: string;
   /** `--name` maps to the manifest's `namePattern` field. */
   readonly namePattern?: string;
 }
@@ -301,6 +303,7 @@ export function runAllow(fs: SetupFs, dir: string, args: AllowArgs): AllowResult
   if (args.repo !== undefined) entry.repo = args.repo;
   if (args.project !== undefined) entry.project = args.project;
   if (args.environment !== undefined) entry.environment = args.environment;
+  if (args.service !== undefined) entry.service = args.service;
   if (args.namePattern !== undefined) entry.namePattern = args.namePattern;
 
   const updated: Manifest = {
@@ -364,6 +367,8 @@ export function parseAllowArgs(argv: readonly string[]): { dir: string; args: Al
   const project = flags.get("project");
   const env = flags.get("env");
   const name = flags.get("name");
+  const service = flags.get("service");
+  if (service) args.service = service;
   if (repo) args.repo = repo;
   if (project) args.project = project;
   if (env) args.environment = env;

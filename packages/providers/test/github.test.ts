@@ -158,3 +158,97 @@ describe("GithubActionsStore (sealed-box placement)", () => {
     await expect(store().place({ store: "github-actions", name: "X" }, secret as never)).rejects.toThrow(/requires target.repo/);
   });
 });
+
+describe("GithubActionsStore — two-value placement (story 0026)", () => {
+  const SECRET = "CLIENT-SECRET-PLAINTEXT-0026";
+  const CLIENT_ID = "CLIENT-ID-PLAINTEXT-0026.access";
+  const pairTarget: PlaceTarget = {
+    store: "github-actions",
+    repo: "scorellis/PasadoDocs",
+    name: "PASADO_UPDATER_CF_ACCESS_CLIENT_SECRET",
+    companionName: "PASADO_UPDATER_CF_ACCESS_CLIENT_ID",
+  };
+  const pair = {
+    descriptor: {} as SecretDescriptor,
+    material: { expose: () => SECRET },
+    companion: { expose: () => CLIENT_ID },
+  };
+
+  /** A fake GitHub that records every request and holds the secrets it was given (as ciphertext). */
+  function fakeGithub(failPut: (name: string, attempt: number) => boolean = () => false, failDelete = false) {
+    const held = new Map<string, string>();
+    const wire: string[] = [];
+    const attempts = new Map<string, number>();
+    const http: HttpFn = async (url, init) => {
+      wire.push(`${init.method ?? "GET"} ${url} ${init.body ?? ""}`);
+      if (url.endsWith("/public-key")) return { status: 200, text: async () => JSON.stringify({ key: "PUBKEYB64", key_id: "kid-1" }) };
+      const name = decodeURIComponent(url.split("/").pop()!);
+      if (init.method === "PUT") {
+        const n = (attempts.get(name) ?? 0) + 1;
+        attempts.set(name, n);
+        if (failPut(name, n)) return { status: 502, text: async () => `upstream echoed ${SECRET}` };
+        held.set(name, JSON.parse(init.body!).encrypted_value);
+        return { status: 201, text: async () => "" };
+      }
+      if (init.method === "DELETE") {
+        if (failDelete) return { status: 500, text: async () => "" };
+        return held.delete(name) ? { status: 204, text: async () => "" } : { status: 404, text: async () => "" };
+      }
+      return { status: 404, text: async () => "" };
+    };
+    const s = new GithubActionsStore({
+      getInstallationToken: async () => "ghs_store_auth",
+      http,
+      seal: async (plaintext) => `SEALED(${plaintext.length})`,
+    });
+    return { s, held, wire };
+  }
+
+  function assertWireValueFree(wire: string[], err?: Error): void {
+    const text = wire.join("\n") + (err ? err.message + String(err.stack) : "");
+    expect(text).not.toContain(SECRET);
+    expect(text).not.toContain(CLIENT_ID);
+  }
+
+  it("seals and writes BOTH values, client id first; only ciphertext crosses the wire", async () => {
+    const { s, held, wire } = fakeGithub();
+    await s.place(pairTarget, pair as never);
+    expect([...held.keys()]).toEqual(["PASADO_UPDATER_CF_ACCESS_CLIENT_ID", "PASADO_UPDATER_CF_ACCESS_CLIENT_SECRET"]);
+    expect(wire.filter((w) => w.startsWith("GET"))).toHaveLength(1); // one public-key fetch for the pair
+    assertWireValueFree(wire);
+  });
+
+  it("retries a transient failure once and still lands the pair", async () => {
+    const { s, held } = fakeGithub((name, n) => name.endsWith("CLIENT_SECRET") && n === 1);
+    await s.place(pairTarget, pair as never);
+    expect(held.size).toBe(2);
+  });
+
+  it("if the second write keeps failing, deletes BOTH names — neither value is left behind", async () => {
+    const { s, held, wire } = fakeGithub((name) => name.endsWith("CLIENT_SECRET"));
+    held.set("PASADO_UPDATER_CF_ACCESS_CLIENT_SECRET", "OLD-CIPHERTEXT"); // the previous rotation's value
+    const err = await s.place(pairTarget, pair as never).catch((e: unknown) => e as Error);
+    expect(err.name).toBe("PairPlacementError");
+    expect(err.message).toMatch(/rolled-back \(HTTP 502\)/);
+    expect(held.size).toBe(0);
+    assertWireValueFree(wire, err);
+  });
+
+  it("if the first write fails, nothing is left either; a failed rollback is reported as such", async () => {
+    const first = fakeGithub((name) => name.endsWith("CLIENT_ID"));
+    await expect(first.s.place(pairTarget, pair as never)).rejects.toThrow(/rolled-back/);
+    expect(first.held.size).toBe(0);
+    const stuck = fakeGithub((name) => name.endsWith("CLIENT_SECRET"), true);
+    await expect(stuck.s.place(pairTarget, pair as never)).rejects.toThrow(/rollback-failed/);
+  });
+
+  it("refuses a half pair before any write (companion without name, name without companion, same name)", async () => {
+    const { s, wire } = fakeGithub();
+    const { companionName: _c, ...single } = pairTarget;
+    await expect(s.place(single, pair as never)).rejects.toThrow(/pair-shape-mismatch/);
+    await expect(s.place(pairTarget, { ...pair, companion: undefined } as never)).rejects.toThrow(/pair-shape-mismatch/);
+    await expect(s.place({ ...pairTarget, companionName: pairTarget.name }, pair as never)).rejects.toThrow(/pair-shape-mismatch/);
+    await expect(s.place({ ...pairTarget, companionName: "a/b" }, pair as never)).rejects.toThrow(/must not contain/);
+    expect(wire).toHaveLength(0);
+  });
+});
