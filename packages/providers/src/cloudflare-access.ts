@@ -25,6 +25,7 @@
  */
 
 import {
+  SafeReasonError,
   SecretValue,
   type MintInput,
   type MintedSecret,
@@ -150,16 +151,16 @@ export class CloudflareAccessProvider implements Provider {
       body: JSON.stringify({ name: input.name, duration: this.#duration }),
     });
     // Never surface the body — on success it holds the client secret.
-    if (res.status >= 400) throw new Error(`cloudflare-access create failed (HTTP ${res.status})`);
+    if (res.status >= 400) throw new SafeReasonError(`cloudflare-access-create-http-${res.status}`, `cloudflare-access create failed (HTTP ${res.status})`);
     let parsed: CreateResponse;
     try {
       parsed = JSON.parse(await res.text()) as CreateResponse;
     } catch {
-      throw new Error("cloudflare-access create: response was not valid JSON");
+      throw new SafeReasonError("cloudflare-access-create-bad-response", "cloudflare-access create: response was not valid JSON");
     }
     const r = parsed.result;
     if (parsed.success !== true || !r?.id || !r.client_id || !r.client_secret || !TOKEN_ID.test(r.id)) {
-      throw new Error("cloudflare-access create: no service token in response");
+      throw new SafeReasonError("cloudflare-access-create-bad-response", "cloudflare-access create: no service token in response");
     }
     const hours = DURATION.exec(this.#duration)?.[1];
     return {
@@ -202,7 +203,7 @@ export class CloudflareAccessProvider implements Provider {
       { method: "DELETE", headers: await this.#auth() },
     );
     if (res.status >= 400 && res.status !== 404) {
-      throw new Error(`cloudflare-access delete failed (HTTP ${res.status})`);
+      throw new SafeReasonError(`cloudflare-access-delete-http-${res.status}`, `cloudflare-access delete failed (HTTP ${res.status})`);
     }
   }
 

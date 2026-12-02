@@ -6,6 +6,19 @@ publishes packages.
 
 ## [Unreleased]
 
+### Fixed — first live mint (2026-12-02, story 0029)
+
+- **GitHub placement could not encrypt.** libsodium-wrappers 0.7.16's ES-module entry imports
+  `./libsodium.mjs`, which ships in the separate `libsodium` package, so the GitHub store's sealed box
+  failed with `ERR_MODULE_NOT_FOUND` under plain Node. The first live mint created a Cloudflare Access
+  token, failed to place it, revoked it 1.1 s later, and returned only `reason: "error"`. The store now
+  loads the package's CommonJS build. Every earlier test injected a fake seal; a new test runs the real one.
+- **Failures name their cause.** A failed mint, rotate or revoke reports a value-free reason code instead
+  of a bare `error`: `cloudflare-access-create-http-403`, `github-public-key-http-404`,
+  `github-put-secret-http-403`, `github-seal-failed`, `verify-failed`, `connect-required`, or a Node
+  runtime code such as `runtime-err-module-not-found`. Codes are checked against a strict slug pattern;
+  messages never reach the reason.
+
 ### Added — approval-click bootstrap (2026-12-02, story 0029, PARTIAL)
 
 secretsminter's own Cloudflare and GitHub permissions now arrive through the operator's approvals in
