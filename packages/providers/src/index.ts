@@ -25,9 +25,54 @@ export { CloudflareAccessProvider, type CloudflareAccessConfig } from "./cloudfl
 export {
   KeychainStore,
   KeychainError,
+  BOOTSTRAP_KEYCHAIN_SERVICE,
   defaultKeychainRunner,
   type KeychainRunner,
   type KeychainRunResult,
 } from "./keychain.js";
 export { SupabaseProvider } from "./supabase.js";
 export { LocalSecretProvider } from "./local-secret.js";
+export {
+  ConnectError,
+  checkBrowserUrl,
+  keychainVault,
+  defaultBrowserOpener,
+  defaultLoopback,
+  defaultConnectHttp,
+  LOOPBACK_ORIGIN,
+  BROWSER_HOSTS,
+  VAULT,
+  type BootstrapVault,
+  type BrowserOpener,
+  type ConnectHttp,
+  type ConnectHttpResponse,
+  type Loopback,
+  type LoopbackFactory,
+  type LoopbackHandler,
+  type LoopbackReply,
+  type LoopbackRequest,
+} from "./connect-common.js";
+export {
+  connectCloudflare,
+  cloudflareTokenSource,
+  disconnectCloudflare,
+  pkceChallenge,
+  CF_AUTHORIZE_URL,
+  CF_TOKEN_URL,
+  CF_REVOKE_URL,
+  CF_SCOPES,
+  CF_CALLBACK_PATH,
+  type CloudflareConnection,
+  type CloudflareConnectDeps,
+} from "./connect-cloudflare.js";
+export {
+  connectGithub,
+  githubKeySource,
+  disconnectGithub,
+  githubAppManifest,
+  GH_PERMISSIONS,
+  GH_PATHS,
+  GH_CREATE_APP_URL,
+  type GithubConnection,
+  type GithubConnectDeps,
+} from "./connect-github.js";

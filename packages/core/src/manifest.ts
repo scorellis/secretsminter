@@ -90,6 +90,13 @@ export function parseManifest(json: string): Manifest {
     }
     manifest.brokerDependencies = m["brokerDependencies"];
   }
+  if (m["bootstrapApprovalHours"] !== undefined) {
+    const h = m["bootstrapApprovalHours"];
+    if (typeof h !== "number" || !Number.isInteger(h) || h < 1 || h > 8760) {
+      throw new ManifestError("bootstrapApprovalHours must be a whole number of hours from 1 to 8760");
+    }
+    manifest.bootstrapApprovalHours = h;
+  }
   return manifest as Manifest;
 }
 

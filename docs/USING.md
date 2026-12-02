@@ -386,21 +386,64 @@ secret: Cloudflare shows it once, to the broker, which seals it straight into Gi
    `pasadodocs.com/updates/*`, add a policy with action **Service Auth** and include **Any Access Service
    Token**. A policy that names one specific token would refuse every newly minted token: the first
    mint's verify would fail (and secretsminter would delete that token), and so would every rotation.
-2. **Cloudflare bootstrap.** Dashboard → My Profile → API Tokens → Create Custom Token. Permission:
-   **Account → Access: Service Tokens → Edit**. Account resources: only the PasadoDocs account. Nothing
-   else. Type the token value **into `./.secretsminter/.env` yourself**, never into a chat:
+2. **Cloudflare: one Approve click** ([0029](stories/0029-approval-click-bootstrap.md)). No token is
+   created, shown or pasted. secretsminter runs OAuth (authorization code + PKCE) the way `wrangler login`
+   does, against a private OAuth client in your own account.
+   - **Once, before the first run — register the OAuth client** (this part is still a dashboard form,
+     because Cloudflare's API for creating OAuth clients itself needs a token, and no prefilled link
+     for the form is known). Dashboard → **Manage account → OAuth clients → Create client**:
+     name `secretsminter`; redirect URL `http://127.0.0.1:8977/cloudflare/callback`; client type
+     **public / PKCE** (token endpoint auth `none`, so there is no client secret); scope **Access:
+     Service Tokens Write** (`access-service-token.write`) and nothing else. Save. The page shows the
+     client's id. That id is a public identifier, not a credential: it grants nothing by itself.
+   - **The click:**
+     ```bash
+     node packages/daemon/dist/cli.js connect cloudflare --client-id <the OAuth client's id>
+     ```
+     It opens `dash.cloudflare.com`'s consent page, asking for `access-service-token.write` and
+     `offline_access` (the refresh token) only. **Approve only a page this command just opened.** The
+     tokens go into your login keychain (service `secretsminter-bootstrap`); `./.secretsminter/connections.json`
+     records the account id, scopes and expiry, never a value. If the approval can see more than one
+     account, add `--account-id <id>`. Later runs need no flags (the client id is recorded).
+   - Keep these in `./.secretsminter/.env` — neither is a secret:
+     ```bash
+     # A URL behind the gate that answers 2xx to a valid token — the updater's manifest is the natural choice.
+     SECRETSMINTER_CF_ACCESS_VERIFY_URL=https://pasadodocs.com/updates/<a file that exists>
+     # optional; default 8760h (one year)
+     # SECRETSMINTER_CF_ACCESS_DURATION=8760h
+     ```
+3. **GitHub: Create, then Install** (the GitHub App Manifest flow). No app id, key or installation id is
+   copied.
    ```bash
-   SECRETSMINTER_CF_ACCOUNT_ID=<the account id>
-   SECRETSMINTER_CF_ACCESS_API_TOKEN=<the token you just created>
-   # A URL behind the gate that answers 2xx to a valid token — the updater's manifest is the natural choice.
-   SECRETSMINTER_CF_ACCESS_VERIFY_URL=https://pasadodocs.com/updates/<a file that exists>
-   # optional; default 8760h (one year)
-   # SECRETSMINTER_CF_ACCESS_DURATION=8760h
+   node packages/daemon/dist/cli.js connect github --repo scorellis/PasadoDocs
    ```
-3. **GitHub bootstrap** (for the GitHub pair). A GitHub App with repository permission **Secrets: Read
-   and write** (Metadata: read is added automatically), installed **only** on `scorellis/PasadoDocs`.
-   Put `SECRETSMINTER_GH_APP_ID`, `SECRETSMINTER_GH_INSTALLATION_ID` and `SECRETSMINTER_GH_PRIVATE_KEY`
-   in the same `.env` (section 4). Secrets write covers both the writes and the rollback deletes.
+   It opens a one-button local page whose only action is a form post to `github.com/settings/apps/new`
+   (GitHub accepts the app request only as a POST, which a plain link cannot make). On GitHub's page,
+   click **Create GitHub App**. secretsminter converts GitHub's one-time code itself, puts the private
+   key in the keychain, and sends the browser to the app's install page: choose **Only select
+   repositories → scorellis/PasadoDocs** and click **Install**. secretsminter then checks through
+   GitHub's API that the installation reaches exactly that repository with only **Secrets: Read and
+   write** and **Metadata: Read**; anything wider is uninstalled and the command fails. Secrets write
+   covers both the writes and the rollback deletes.
+
+   **Expiry and renewal.** Each approval lasts `bootstrapApprovalHours` from the signed manifest, 168
+   (seven days) if unset. After that the daemon refuses to use it and names the command to run; rerun
+   the same `connect` command and approve again. `connect status` shows both approvals and their
+   expiry, never a value.
+
+   **One command revokes everything:** `node packages/daemon/dist/cli.js disconnect` revokes the
+   Cloudflare grant, uninstalls the GitHub App, deletes the keychain items and clears the record
+   (`disconnect cloudflare` or `disconnect github` for one). GitHub has no API to delete an app
+   registration; the command prints the one-click page for that.
+
+   The `.env` route (`SECRETSMINTER_CF_ACCESS_API_TOKEN`, `SECRETSMINTER_GH_*`) still works where there
+   is no keychain (the Docker image) and wins when both are present; on the Mac, leave those unset.
+
+   **Not yet run live** (built and tested against fakes only): both flows end to end; whether
+   Cloudflare accepts an `http://127.0.0.1` redirect URL for a private client; the token response's
+   lifetimes; whether `GET /accounts` answers to a token holding only these scopes (if not, pass
+   `--account-id`); whether GitHub accepts `http://127.0.0.1` as the app's redirect and setup URLs and
+   returns `state` on the setup redirect; whether a 2048-bit key fits the keychain's stdin route.
 4. **The keychain pair needs the daemon running on your Mac**, as you, with the login keychain unlocked.
    The `keychain` store is registered only on macOS (not in the Docker image).
 5. **Allow-list the four names** (each half of a pair is allowed on its own; neither implies the other):
@@ -410,7 +453,7 @@ secret: Cloudflare shows it once, to the broker, which seals it straight into Gi
    node packages/daemon/dist/cli.js allow --store keychain --service pasado-updater-cf-access --name client-id
    node packages/daemon/dist/cli.js allow --store keychain --service pasado-updater-cf-access --name client-secret
    ```
-6. Restart the MCP server (section 5) so the daemon reads the new `.env` and manifest.
+6. Restart the MCP server (section 5) so the daemon reads the new manifest and the recorded approvals.
 
 ### 8.2 Dry run, approve, mint (through the MCP tools)
 

@@ -34,6 +34,9 @@ export interface Manifest {
   readonly neverRotate?: readonly string[];
   /** Secret ids the broker itself depends on — the self-lockout set (guard.ts). */
   readonly brokerDependencies?: readonly string[];
+  /** How long an operator's approval-click bootstrap (story 0029: `secretsminter connect`) stays
+   *  valid, in hours. Absent means the short default (168h, seven days). */
+  readonly bootstrapApprovalHours?: number;
 }
 
 export class DestinationDeniedError extends Error {

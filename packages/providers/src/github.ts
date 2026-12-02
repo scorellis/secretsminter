@@ -79,7 +79,9 @@ export function makeAppJwt(appId: string, privateKeyPem: string, nowSeconds: num
 export interface GithubConfig {
   readonly appId: string;
   readonly installationId: string;
-  readonly privateKeyPem: string;
+  /** The App private key PEM (the `.env` route), or a function that yields it from the keychain
+   *  (story 0029's `connect github` route; it enforces the approval's expiry). */
+  readonly privateKeyPem: string | (() => Promise<string>);
   readonly http?: HttpFn;
   /** ms-since-epoch clock, for the JWT's iat/exp. Injectable for tests. */
   readonly now?: () => number;
@@ -94,7 +96,7 @@ export class GithubProvider implements Provider {
   readonly id = "github" as const;
   readonly #appId: string;
   readonly #installationId: string;
-  readonly #privateKeyPem: string;
+  readonly #privateKeyPem: string | (() => Promise<string>);
   readonly #http: HttpFn;
   readonly #now: () => number;
 
@@ -122,7 +124,8 @@ export class GithubProvider implements Provider {
 
   /** Mint a fresh installation token (~1h). Public so a Store can use it for its own auth. */
   async installationToken(): Promise<{ token: string; expiresAt?: string }> {
-    const jwt = makeAppJwt(this.#appId, this.#privateKeyPem, Math.floor(this.#now() / 1000));
+    const pem = typeof this.#privateKeyPem === "string" ? this.#privateKeyPem : await this.#privateKeyPem();
+    const jwt = makeAppJwt(this.#appId, pem, Math.floor(this.#now() / 1000));
     const res = await this.#http(
       `${GH_API}/app/installations/${this.#installationId}/access_tokens`,
       { method: "POST", headers: { ...GH_HEADERS, Authorization: `Bearer ${jwt}` } },
