@@ -8,7 +8,7 @@
  * configured. Nothing secret is stored here; provider bootstraps are read from env at assembly time.
  */
 
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import {
   Broker,
   DenyAllGate,
@@ -47,7 +47,7 @@ import {
   type BootstrapVault,
 } from "@secretsminter/providers";
 import type { DaemonConfig } from "./config.js";
-import { connectedProviders, connectionsPathFor, parseConnections } from "./connect.js";
+import { connectedProviders, connectionsPathFor, parseConnections, writeConnectionsFile } from "./connect.js";
 
 export interface DaemonIo {
   /** File contents, or null if absent. */
@@ -65,7 +65,7 @@ export const defaultIo: DaemonIo = {
   readText: (p) => (existsSync(p) ? readFileSync(p, "utf8") : null),
   env: process.env,
   platform: process.platform,
-  writeText: (p, d) => writeFileSync(p, d),
+  writeText: writeConnectionsFile,
 };
 
 /**

@@ -12,6 +12,7 @@
  * run only from the operator's terminal. Every line they print goes to stderr and is value-free.
  */
 
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { verifyAndLoadManifest } from "@secretsminter/core";
 import {
@@ -97,6 +98,16 @@ export function connectionsPathFor(config: Pick<DaemonConfig, "connectionsPath" 
   if (config.connectionsPath !== undefined) return config.connectionsPath;
   if (config.manifestPath !== undefined) return join(dirname(config.manifestPath), "connections.json");
   return join(".secretsminter", "connections.json");
+}
+
+/**
+ * Write the value-free connections record, creating its directory first (owner-only, 0700, with any
+ * missing parents) so a first `connect` works in a checkout that has no `.secretsminter/` yet. The
+ * file itself is owner-only (0600). An existing directory's mode is left as the operator set it.
+ */
+export function writeConnectionsFile(path: string, data: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, data, { mode: 0o600 });
 }
 
 export interface ConnectDeps {
@@ -190,6 +201,9 @@ export async function runConnect(argv: readonly string[], deps: ConnectDeps): Pr
     });
     save({ ...load(), cloudflare: conn });
     deps.say(`Cloudflare connected: account ${conn.accountId}, scopes [${conn.scopes.join(", ")}], approved until ${conn.approvedUntil}.`);
+    if (!cloudflareRenews(conn)) {
+      deps.say("No refresh token: when that time passes, run `secretsminter connect cloudflare` again (one Approve click).");
+    }
     deps.say("The credential is in your login keychain (service secretsminter-bootstrap). Restart the MCP server to use it.");
     return;
   }
@@ -258,13 +272,25 @@ export async function runDisconnect(argv: readonly string[], deps: ConnectDeps):
   if (!clean) throw new ConnectError("disconnect finished with failures (above); local state was cleared where it could be");
 }
 
+/**
+ * True when the approval outlives its first access token, which only a refresh token allows. Without
+ * one, `connect cloudflare` records `approvedUntil` equal to `accessExpiresAt`.
+ */
+export function cloudflareRenews(c: Pick<CloudflareConnection, "approvedUntil" | "accessExpiresAt">): boolean {
+  return Date.parse(c.approvedUntil) > Date.parse(c.accessExpiresAt);
+}
+
 /** Value-free status lines. */
 export function statusLines(rec: ConnectionsRecord, now: number): string[] {
   const exp = (until: string): string => (now >= Date.parse(until) ? `EXPIRED ${until}` : `approved until ${until}`);
   const lines: string[] = [];
+  const cf = rec.cloudflare;
   lines.push(
-    rec.cloudflare
-      ? `cloudflare: account ${rec.cloudflare.accountId}, scopes [${rec.cloudflare.scopes.join(", ")}], ${exp(rec.cloudflare.approvedUntil)}`
+    cf
+      ? `cloudflare: account ${cf.accountId}, scopes [${cf.scopes.join(", ")}], ${exp(cf.approvedUntil)}` +
+          (cloudflareRenews(cf)
+            ? now >= Date.parse(cf.approvedUntil) ? " (run `secretsminter connect cloudflare` again)" : ""
+            : " (no refresh token: lasts one access-token lifetime; when it expires, run `secretsminter connect cloudflare` again)")
       : "cloudflare: not connected (secretsminter connect cloudflare)",
   );
   lines.push(

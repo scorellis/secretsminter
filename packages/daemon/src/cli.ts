@@ -21,7 +21,7 @@ import { serveStdio } from "@secretsminter/mcp";
 import { keychainVault, KeychainStore } from "@secretsminter/providers";
 import { buildBroker } from "./build.js";
 import { configFromEnv } from "./config.js";
-import { runConnect, runDisconnect, type ConnectDeps } from "./connect.js";
+import { runConnect, runDisconnect, writeConnectionsFile, type ConnectDeps } from "./connect.js";
 import { loadEnvFile } from "./env.js";
 import {
   parseAllowArgs,
@@ -144,7 +144,7 @@ function connectDeps(argv: readonly string[]): ConnectDeps {
     config: configFromEnv(),
     env: process.env,
     readText: (p) => (existsSync(p) ? readFileSync(p, "utf8") : null),
-    writeText: (p, d) => writeFileSync(p, d, { mode: 0o600 }),
+    writeText: writeConnectionsFile,
     vault: process.platform === "darwin" ? keychainVault(new KeychainStore()) : null,
     say: (line) => process.stderr.write(`secretsminter: ${line}\n`),
   };

@@ -12,8 +12,13 @@ secretsminter's own Cloudflare and GitHub permissions now arrive through the ope
 the browser, never pasted values. Built and tested against fakes; **no live run yet**.
 
 - **`secretsminter connect cloudflare`** — OAuth authorization code + PKCE (S256) on a loopback
-  listener, scopes `access-service-token.write` and `offline_access` only; a wider grant is refused and
-  revoked. Access and refresh tokens go to the macOS keychain (service `secretsminter-bootstrap`).
+  listener, scope `access-service-token.write` only; a wider grant is refused and revoked. The access
+  token goes to the macOS keychain (service `secretsminter-bootstrap`). The first live run found that
+  Cloudflare refuses `offline_access` to a dashboard-registered client, so there is no refresh token and
+  an approval lasts one access-token lifetime: re-run `connect cloudflare` when it expires (`connect` and
+  `connect status` say so). The same run also led to: the vendor's error reason in every connect error
+  (sanitized, capped at 300 characters, run values redacted), `--account-id` trusted when `GET /accounts`
+  lists nothing, and the record's directory created (0700) before it is written.
 - **`secretsminter connect github --repo owner/name`** — the GitHub App Manifest flow (Secrets write,
   Metadata read, private, no events); the code is converted in-process, the key goes to the keychain,
   and the installation is verified through the API to reach exactly one repository.

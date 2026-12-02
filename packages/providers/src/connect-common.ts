@@ -242,6 +242,39 @@ export async function jsonOrNull(res: ConnectHttpResponse): Promise<unknown> {
   }
 }
 
+/**
+ * A vendor's own error text, made safe to print: printable ASCII only, each part at most 300
+ * characters, and any value this run holds (a code, a verifier, a token) replaced by `[redacted]`.
+ * OAuth error codes and descriptions are the vendor's public wording, never a secret, but a
+ * description that echoed a request parameter must not carry it into the terminal.
+ */
+export function vendorText(parts: readonly unknown[], redact: readonly string[] = []): string {
+  return parts
+    .filter((s): s is string => typeof s === "string" && s.length > 0)
+    .map((s) => {
+      let t = s;
+      for (const r of redact) if (r.length > 0) t = t.split(r).join("[redacted]");
+      return t.replace(/[^\x20-\x7e]/g, "").slice(0, 300);
+    })
+    .filter((s) => s.length > 0)
+    .join(": ");
+}
+
+/** ` — <vendor> said: <text>` when there is text, else empty. */
+export function saidSuffix(vendor: string, text: string): string {
+  return text.length > 0 ? ` — ${vendor} said: ${text}` : "";
+}
+
+/**
+ * The vendor's explanation from a failed response body: OAuth's `error` / `error_description`
+ * (RFC 6749 §5.2) or GitHub's `message`. Only those named fields are read, never the rest of the body.
+ */
+export async function errorBodyText(res: ConnectHttpResponse, redact: readonly string[] = []): Promise<string> {
+  const b = (await jsonOrNull(res)) as Record<string, unknown> | null;
+  if (b === null || typeof b !== "object") return "";
+  return vendorText([b["error"], b["error_description"], b["message"]], redact);
+}
+
 /** Refuse to proceed past an approval that has expired. */
 export function assertNotExpired(approvedUntil: string, now: number, vendor: string, command: string): void {
   const until = Date.parse(approvedUntil);

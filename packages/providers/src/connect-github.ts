@@ -40,7 +40,10 @@ import {
   defaultLoopback,
   escapeHtml,
   hostMatches,
+  errorBodyText,
   jsonOrNull,
+  saidSuffix,
+  vendorText,
   openChecked,
   page,
   randomToken,
@@ -165,7 +168,9 @@ export async function connectGithub(d: GithubConnectDeps): Promise<GithubConnect
       }
       const code = req.query.get("code");
       if (code === null || !/^[A-Za-z0-9_-]{1,128}$/.test(code)) {
-        fail(new ConnectError("GitHub did not return an app code; nothing was stored"));
+        // GitHub's own error code and description, when it sent them, say why (sanitized).
+        const why = vendorText([req.query.get("error"), req.query.get("error_description")], [state]);
+        fail(new ConnectError(`GitHub did not return an app code${saidSuffix("GitHub", why)}; nothing was stored`));
         return { status: 400, html: page("Not created", "<p>No app was created. Nothing was stored.</p>") };
       }
       try {
@@ -187,7 +192,10 @@ export async function connectGithub(d: GithubConnectDeps): Promise<GithubConnect
       }
       const id = req.query.get("installation_id");
       if (id === null || !INSTALLATION_ID.test(id)) {
-        fail(new ConnectError("GitHub did not return an installation id"));
+        // `setup_action=request`: the signed-in user may only REQUEST an install; an owner must approve it.
+        const requested = req.query.get("setup_action") === "request" ? " (the install was only requested; an owner of the account must approve it, then run connect github again)" : "";
+        const why = vendorText([req.query.get("error"), req.query.get("error_description")], [state]);
+        fail(new ConnectError(`GitHub did not return an installation id${requested}${saidSuffix("GitHub", why)}`));
         return { status: 400, html: page("Not installed", "<p>Not installed.</p>") };
       }
       installed.resolve(id);
@@ -226,7 +234,10 @@ export async function connectGithub(d: GithubConnectDeps): Promise<GithubConnect
 /** Exchange the manifest code inside this process; key → vault; return only the id and slug. */
 async function convert(http: ConnectHttp, code: string, owner: string, vault: BootstrapVault): Promise<{ appId: string; slug: string }> {
   const res = await http(`${GH_API}/app-manifests/${code}/conversions`, { method: "POST", headers: GH_HEADERS });
-  if (res.status >= 400) throw new ConnectError(`GitHub app conversion failed (HTTP ${res.status}); nothing was stored`);
+  if (res.status >= 400) {
+    const why = await errorBodyText(res, [code]);
+    throw new ConnectError(`GitHub app conversion failed (HTTP ${res.status})${saidSuffix("GitHub", why)}; nothing was stored`);
+  }
   const c = (await jsonOrNull(res)) as Conversion | null;
   const id = typeof c?.id === "number" || typeof c?.id === "string" ? String(c.id) : "";
   const slug = typeof c?.slug === "string" ? c.slug : "";
@@ -264,7 +275,7 @@ async function verifyInstallation(
   const auth = { ...GH_HEADERS, Authorization: `Bearer ${jwt}` };
   const problem = await (async (): Promise<string | null> => {
     const res = await http(`${GH_API}/app/installations/${installationId}`, { method: "GET", headers: auth });
-    if (res.status >= 400) return `the installation could not be read (HTTP ${res.status})`;
+    if (res.status >= 400) return `the installation could not be read (HTTP ${res.status})${saidSuffix("GitHub", await errorBodyText(res, [jwt]))}`;
     const inst = (await jsonOrNull(res)) as {
       app_id?: unknown;
       account?: { login?: unknown };
@@ -281,14 +292,16 @@ async function verifyInstallation(
       if (GH_PERMISSIONS[k] !== v) return `the installation holds a permission it should not (${k}: ${String(v)})`;
     }
     const tokRes = await http(`${GH_API}/app/installations/${installationId}/access_tokens`, { method: "POST", headers: auth });
-    if (tokRes.status >= 400) return `an installation token could not be minted (HTTP ${tokRes.status})`;
+    if (tokRes.status >= 400) return `an installation token could not be minted (HTTP ${tokRes.status})${saidSuffix("GitHub", await errorBodyText(tokRes, [jwt]))}`;
     const tok = (await jsonOrNull(tokRes)) as { token?: unknown } | null;
     if (typeof tok?.token !== "string") return "an installation token could not be minted";
     const reposRes = await http(`${GH_API}/installation/repositories?per_page=100`, {
       method: "GET",
       headers: { ...GH_HEADERS, Authorization: `Bearer ${new SecretValue(tok.token).expose()}` },
     });
-    if (reposRes.status >= 400) return `the installation's repositories could not be listed (HTTP ${reposRes.status})`;
+    if (reposRes.status >= 400) {
+      return `the installation's repositories could not be listed (HTTP ${reposRes.status})${saidSuffix("GitHub", await errorBodyText(reposRes, [jwt, tok.token]))}`;
+    }
     const list = (await jsonOrNull(reposRes)) as { repositories?: { full_name?: unknown }[] } | null;
     const names = (list?.repositories ?? []).map((r) => String(r.full_name).toLowerCase());
     if (names.length !== 1 || names[0] !== repo.toLowerCase()) {

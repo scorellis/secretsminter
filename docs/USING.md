@@ -400,11 +400,22 @@ secret: Cloudflare shows it once, to the broker, which seals it straight into Gi
      ```bash
      node packages/daemon/dist/cli.js connect cloudflare --client-id <the OAuth client's id>
      ```
-     It opens `dash.cloudflare.com`'s consent page, asking for `access-service-token.write` and
-     `offline_access` (the refresh token) only. **Approve only a page this command just opened.** The
-     tokens go into your login keychain (service `secretsminter-bootstrap`); `./.secretsminter/connections.json`
-     records the account id, scopes and expiry, never a value. If the approval can see more than one
-     account, add `--account-id <id>`. Later runs need no flags (the client id is recorded).
+     It opens `dash.cloudflare.com`'s consent page, asking for `access-service-token.write` only.
+     **Approve only a page this command just opened.** The token goes into your login keychain
+     (service `secretsminter-bootstrap`); `./.secretsminter/connections.json` (its directory is created
+     if missing, owner-only) records the account id, scopes and expiry, never a value. **Pass
+     `--account-id <id>` on the first run:** a token holding only this scope gets an empty list from
+     `GET /accounts`, so secretsminter cannot find the account itself (the id is not a secret). Later
+     runs need no flags (the client id and account id are recorded).
+   - **No refresh token, so one approval lasts one access token.** Cloudflare refuses `offline_access`
+     to a dashboard-registered client ("The OAuth 2.0 Client is not allowed to request scope
+     'offline_access'"), so secretsminter does not ask for it and gets no refresh token. The approval
+     therefore ends when the access token does, not after `bootstrapApprovalHours`. Cloudflare does not
+     publish that lifetime for these clients; `connect cloudflare` prints the `expires_in` Cloudflare
+     stated (or says it assumed one hour when none was stated), and `connect status` shows when the
+     approval ends. **When it expires, run `connect cloudflare` again** (one Approve click). If Cloudflare
+     ever does return a refresh token, secretsminter stores it and renews the access token by itself
+     until `bootstrapApprovalHours`.
    - Keep these in `./.secretsminter/.env` — neither is a secret:
      ```bash
      # A URL behind the gate that answers 2xx to a valid token — the updater's manifest is the natural choice.
@@ -426,10 +437,16 @@ secret: Cloudflare shows it once, to the broker, which seals it straight into Gi
    write** and **Metadata: Read**; anything wider is uninstalled and the command fails. Secrets write
    covers both the writes and the rollback deletes.
 
-   **Expiry and renewal.** Each approval lasts `bootstrapApprovalHours` from the signed manifest, 168
-   (seven days) if unset. After that the daemon refuses to use it and names the command to run; rerun
-   the same `connect` command and approve again. `connect status` shows both approvals and their
-   expiry, never a value.
+   **Expiry and renewal.** The GitHub approval lasts `bootstrapApprovalHours` from the signed manifest,
+   168 (seven days) if unset. The Cloudflare approval lasts one access-token lifetime (above), unless
+   Cloudflare issues a refresh token, in which case it too lasts `bootstrapApprovalHours`. After that
+   the daemon refuses to use it and names the command to run; rerun the same `connect` command and
+   approve again. `connect status` shows both approvals and their expiry, never a value, and says when
+   the Cloudflare one has no refresh token.
+
+   **When an approval fails,** the error carries the vendor's own reason (OAuth's `error` and
+   `error_description`, or GitHub's `message`), cut to printable text of at most 300 characters, with
+   any code or token of this run replaced by `[redacted]`.
 
    **One command revokes everything:** `node packages/daemon/dist/cli.js disconnect` revokes the
    Cloudflare grant, uninstalls the GitHub App, deletes the keychain items and clears the record
@@ -439,10 +456,11 @@ secret: Cloudflare shows it once, to the broker, which seals it straight into Gi
    The `.env` route (`SECRETSMINTER_CF_ACCESS_API_TOKEN`, `SECRETSMINTER_GH_*`) still works where there
    is no keychain (the Docker image) and wins when both are present; on the Mac, leave those unset.
 
-   **Not yet run live** (built and tested against fakes only): both flows end to end; whether
-   Cloudflare accepts an `http://127.0.0.1` redirect URL for a private client; the token response's
-   lifetimes; whether `GET /accounts` answers to a token holding only these scopes (if not, pass
-   `--account-id`); whether GitHub accepts `http://127.0.0.1` as the app's redirect and setup URLs and
+   **Seen on the first live Cloudflare run (2026-12-02):** the `http://127.0.0.1` redirect and the
+   code exchange work; `offline_access` is refused (above); `GET /accounts` answers with an empty list
+   (above); a missing `.secretsminter/` directory made the record write fail (fixed: the directory is
+   created). **Not yet seen live:** the access token's `expires_in`; the first mint with the
+   keychain-held token; the whole GitHub flow, including whether GitHub accepts `http://127.0.0.1` as the app's redirect and setup URLs and
    returns `state` on the setup redirect; whether a 2048-bit key fits the keychain's stdin route.
 4. **The keychain pair needs the daemon running on your Mac**, as you, with the login keychain unlocked.
    The `keychain` store is registered only on macOS (not in the Docker image).

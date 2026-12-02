@@ -36,7 +36,9 @@ fallback is needed. The endpoints were confirmed from
 `https://dash.cloudflare.com/.well-known/openid-configuration` and
 <https://developers.cloudflare.com/fundamentals/oauth/integrate-with-cloudflare/>: authorize
 `https://dash.cloudflare.com/oauth2/auth`, token `.../oauth2/token`, revoke `.../oauth2/revoke`; S256
-PKCE, token auth method `none`, and the `offline_access` scope are all listed as supported.
+PKCE, token auth method `none`, and the `offline_access` scope are all listed as supported. (The
+first live run showed the listing is not the whole story: a dashboard-registered client is refused
+`offline_access`. See "Live findings" below.)
 
 The research that preceded the answer is kept below.
 
@@ -65,12 +67,36 @@ What was found (Cloudflare developer documentation):
 
 - [x] **Task 1: settle the Cloudflare scope question** (above).
 - [x] Tests against injectable fakes for the browser, the loopback listener, both vendors' endpoints and the keychain (`packages/providers/test/connect-cloudflare.test.ts`, `connect-github.test.ts`, `packages/daemon/test/connect.test.ts`): a callback addressed to another host, or carrying the wrong `state`, stops the flow; the browser opener refuses anything but https `dash.cloudflare.com` / `github.com` (and its own loopback page); no record, printed line, browser page or error contains a credential; an expired approval is refused at use; a wider grant is refused and revoked; a wider installation is refused and uninstalled; disconnect removes every item. (Written alongside the code, not strictly before it.)
-- [x] Cloudflare OAuth flow — `packages/providers/src/connect-cloudflare.ts`: authorization code + PKCE S256, loopback `http://127.0.0.1:8977/cloudflare/callback`, scopes `access-service-token.write` + `offline_access` only, refresh with rotation write-back.
+- [x] Cloudflare OAuth flow — `packages/providers/src/connect-cloudflare.ts`: authorization code + PKCE S256, loopback `http://127.0.0.1:8977/cloudflare/callback`, scope `access-service-token.write` only (`offline_access` dropped after the live run refused it; refresh with rotation write-back stays for a client that is issued a refresh token).
 - [x] GitHub App Manifest flow — `packages/providers/src/connect-github.ts`: manifest with `secrets: write`, `metadata: read`, private, no events; code converted in-process; client secret and webhook secret dropped unread; installation verified through the API (this app, the repo's owner, selected repositories, exactly one repository, no extra permission).
 - [x] The Cloudflare Access provider and the GitHub provider + Actions store read these credentials from the keychain (`packages/daemon/src/connect.ts` `connectedProviders`, wired in `build.ts`); the `.env` route remains for hosts without a keychain and wins when both are set.
 - [x] `secretsminter disconnect` (revoke at both vendors, delete keychain items, clear the record) and expiry (`bootstrapApprovalHours` in the signed manifest, default 168h). CLI only, deliberately not MCP tools (ADR 0005: an agent must not start, widen or sever the broker's own authority).
 - [x] `USING.md` 8.1 steps 2 and 3 rewritten as the click flow.
+- [x] Fixes from the first live Cloudflare run (2026-12-02), each with a test: the vendor's error reason is carried into the error, sanitized and capped; `offline_access` no longer requested; an empty `GET /accounts` list trusts `--account-id`; the record's directory is created (0700) before the write. The GitHub flow got the same error-reason handling (callback `error`, `setup_action=request`, API `message`).
 - [ ] **Live:** one real run, both approvals, then one live mint (0026) using only keychain-held credentials. Then flip to DONE.
+
+## Live findings (first Cloudflare run, 2026-12-02)
+
+1. **The callback error was swallowed.** Cloudflare's `error` / `error_description` were dropped, so the
+   operator saw only "did not grant access". The error now carries them (printable ASCII, at most 300
+   characters each, this run's `state` redacted). The token-exchange and refresh failures now carry
+   Cloudflare's `error` / `error_description` too (never the rest of the body; the code, verifier and
+   refresh token are redacted).
+2. **`offline_access` is refused** for a dashboard-registered client: "invalid_scope … The OAuth 2.0
+   Client is not allowed to request scope 'offline_access'". secretsminter now asks for
+   `access-service-token.write` alone, so **there is no refresh token and an approval lasts one
+   access-token lifetime**; the operator re-runs `connect cloudflare` when it expires. `connect` says so
+   and prints the lifetime; `connect status` says so. **The lifetime itself is not yet known:**
+   Cloudflare does not document `expires_in` for these clients (the 15-minute default in its docs is for
+   Access managed OAuth, a different server), and the live run stopped before printing it. The next
+   successful `connect cloudflare` prints it. If a refresh token is ever returned (with or without
+   `offline_access` in the grant, which is tolerated because it confers no permission), it is stored
+   and used until `bootstrapApprovalHours`.
+3. **`GET /accounts` returns an empty list** to a token holding only `access-service-token.write`. An
+   empty list now means "cannot see accounts", and the operator's `--account-id` is trusted (a wrong id
+   fails at the first mint). Without `--account-id` the command says to pass it, and the grant is revoked.
+4. **The record write failed with ENOENT** when `.secretsminter/` did not exist. The writer now creates
+   the directory (and any missing parents) with mode 0700 before writing the file 0600.
 
 ## What still needs a human beyond a click
 
@@ -88,8 +114,8 @@ What was found (Cloudflare developer documentation):
 
 ## Untested live
 
-Both flows end to end; Cloudflare accepting an `http://127.0.0.1` redirect for a private client; the
-token response's lifetimes and refresh-token rotation; `GET /accounts` answering to a token with only
-these scopes (fallback: `--account-id`); GitHub accepting `http://127.0.0.1` redirect and setup URLs
+The Cloudflare flow past the record write (the access token's `expires_in`, the first mint with the
+keychain-held token); refresh-token rotation (no refresh token is issued to this client); the GitHub flow
+end to end, including GitHub accepting `http://127.0.0.1` redirect and setup URLs
 and returning `state` on the setup redirect (the build does not depend on it: the installation is
 verified through the API); a 2048-bit key fitting the keychain's stdin route.

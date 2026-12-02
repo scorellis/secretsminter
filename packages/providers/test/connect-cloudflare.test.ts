@@ -55,19 +55,34 @@ interface Call {
   headers: Record<string, string>;
 }
 
-function fakeCloudflare(opts: { tokenStatus?: number; scope?: string; accounts?: string[] | "forbidden"; refresh?: boolean; revokeStatus?: number } = {}) {
+/**
+ * Cloudflare as seen live on 2026-12-02: a dashboard-registered client gets no `offline_access`, so by
+ * default the token response has NO refresh token and the grant is the one scope. `refresh: true`
+ * models a client that is issued one (refresh support stays for that case).
+ */
+function fakeCloudflare(
+  opts: {
+    tokenStatus?: number;
+    tokenError?: Record<string, unknown>;
+    scope?: string;
+    accounts?: string[] | "forbidden";
+    refresh?: boolean;
+    expiresIn?: number | null;
+    revokeStatus?: number;
+  } = {},
+) {
   const calls: Call[] = [];
   const http: ConnectHttp = async (url, init) => {
     calls.push({ url, method: init.method, headers: init.headers, ...(init.body !== undefined ? { body: init.body } : {}) });
     const reply = (status: number, body: unknown) => ({ status, text: async () => JSON.stringify(body) });
     if (url === CF_TOKEN_URL) {
-      if (opts.tokenStatus) return reply(opts.tokenStatus, { error: "bad", leaked: ACCESS });
+      if (opts.tokenStatus) return reply(opts.tokenStatus, opts.tokenError ?? { error: "bad", leaked: ACCESS });
       const grant = new URLSearchParams(init.body).get("grant_type");
       return reply(200, {
         access_token: grant === "refresh_token" ? `${ACCESS}-r` : ACCESS,
-        ...(opts.refresh === false ? {} : { refresh_token: grant === "refresh_token" ? `${REFRESH}-r` : REFRESH }),
-        expires_in: 3600,
-        scope: opts.scope ?? "access-service-token.write offline_access",
+        ...(opts.refresh === true ? { refresh_token: grant === "refresh_token" ? `${REFRESH}-r` : REFRESH } : {}),
+        ...(opts.expiresIn === null ? {} : { expires_in: opts.expiresIn ?? 3600 }),
+        scope: opts.scope ?? "access-service-token.write",
         token_type: "bearer",
       });
     }
@@ -130,14 +145,14 @@ function deps(extra: Partial<Parameters<typeof connectCloudflare>[0]> = {}) {
 }
 
 describe("connect cloudflare — the happy path is one Approve click", () => {
-  it("opens only Cloudflare's consent page, asks for exactly the two scopes, uses PKCE S256, stores the tokens in the vault", async () => {
+  it("opens only Cloudflare's consent page, asks for exactly the one scope (no offline_access), uses PKCE S256, stores the token in the vault", async () => {
     const t = deps();
     const conn = await connectCloudflare(t.d);
 
     expect(t.browser.opened).toHaveLength(1);
     const u = new URL(t.browser.opened[0]!);
     expect(`${u.origin}${u.pathname}`).toBe(CF_AUTHORIZE_URL);
-    expect(u.searchParams.get("scope")).toBe("access-service-token.write offline_access");
+    expect(u.searchParams.get("scope")).toBe("access-service-token.write");
     expect(u.searchParams.get("response_type")).toBe("code");
     expect(u.searchParams.get("client_id")).toBe(CLIENT);
     expect(u.searchParams.get("redirect_uri")).toBe(`${ORIGIN}/cloudflare/callback`);
@@ -151,13 +166,14 @@ describe("connect cloudflare — the happy path is one Approve click", () => {
     expect(pkceChallenge(body.get("code_verifier")!)).toBe(u.searchParams.get("code_challenge"));
 
     expect(t.vault.items.get("cloudflare-access-token")).toBe(ACCESS);
-    expect(t.vault.items.get("cloudflare-refresh-token")).toBe(REFRESH);
+    expect(t.vault.items.has("cloudflare-refresh-token")).toBe(false);
+    // No refresh token: the approval ends with the access token, not after the 168-hour lifetime.
     expect(conn).toEqual({
       clientId: CLIENT,
       accountId: ACCOUNT,
-      scopes: ["access-service-token.write", "offline_access"],
+      scopes: ["access-service-token.write"],
       approvedAt: "2026-12-02T12:00:00.000Z",
-      approvedUntil: "2026-12-09T12:00:00.000Z",
+      approvedUntil: "2026-12-02T13:00:00.000Z",
       accessExpiresAt: "2026-12-02T13:00:00.000Z",
     });
     expect(t.browser.isClosed()).toBe(true);
@@ -167,6 +183,7 @@ describe("connect cloudflare — the happy path is one Approve click", () => {
     const t = deps();
     const conn = await connectCloudflare(t.d);
     const visible = JSON.stringify(conn) + t.said.join("\n") + t.browser.opened.join("\n") + JSON.stringify(t.browser.replies);
+    expect(t.said.length).toBeGreaterThan(1);
     for (const v of [ACCESS, REFRESH, "auth-code-xyz"]) expect(visible).not.toContain(v);
   });
 
@@ -177,18 +194,52 @@ describe("connect cloudflare — the happy path is one Approve click", () => {
     expect(conn.accountId).toBe(OTHER);
   });
 
+  it("an EMPTY account list (a token holding only access-service-token.write, seen live) trusts the named account", async () => {
+    const t = deps({ accountId: ACCOUNT });
+    const cf = fakeCloudflare({ accounts: [] });
+    expect((await connectCloudflare({ ...t.d, http: cf.http })).accountId).toBe(ACCOUNT);
+    // With no account named, the operator is told to name one, and the grant is not left behind.
+    const u = deps();
+    const cf2 = fakeCloudflare({ accounts: [] });
+    await expect(connectCloudflare({ ...u.d, http: cf2.http })).rejects.toThrow(/cannot list accounts \(HTTP 200\); pass --account-id/);
+    expect(cf2.calls.some((c) => c.url === CF_REVOKE_URL)).toBe(true);
+    expect(u.vault.items.size).toBe(0);
+  });
+
   it("uses the named account when the approval cannot list accounts", async () => {
     const t = deps({ accountId: ACCOUNT });
     const cf = fakeCloudflare({ accounts: "forbidden" });
     expect((await connectCloudflare({ ...t.d, http: cf.http })).accountId).toBe(ACCOUNT);
   });
 
-  it("without a refresh token, the approval lasts no longer than the access token", async () => {
+  it("without a refresh token, the approval lasts one access-token lifetime, and the operator is told to re-run connect", async () => {
     const t = deps();
-    const cf = fakeCloudflare({ refresh: false });
+    const cf = fakeCloudflare({ expiresIn: 900 });
     const conn = await connectCloudflare({ ...t.d, http: cf.http });
-    expect(conn.approvedUntil).toBe("2026-12-02T13:00:00.000Z");
+    expect(conn.approvedUntil).toBe("2026-12-02T12:15:00.000Z");
+    expect(conn.accessExpiresAt).toBe(conn.approvedUntil);
     expect(t.vault.items.has("cloudflare-refresh-token")).toBe(false);
+    const line = t.said.find((l) => l.includes("no refresh token"))!;
+    expect(line).toContain("900 s, as Cloudflare stated");
+    expect(line).toContain("Re-run `secretsminter connect cloudflare` when it expires");
+  });
+
+  it("when Cloudflare states no expires_in, one hour is assumed and the operator is told so", async () => {
+    const t = deps();
+    const conn = await connectCloudflare({ ...t.d, http: fakeCloudflare({ expiresIn: null }).http });
+    expect(conn.approvedUntil).toBe("2026-12-02T13:00:00.000Z");
+    expect(t.said.join("\n")).toContain("Cloudflare stated none; assumed 3600 s");
+  });
+
+  it("when Cloudflare DOES return a refresh token (offline_access tolerated in the grant), the approval runs its full lifetime", async () => {
+    const t = deps();
+    const cf = fakeCloudflare({ refresh: true, scope: "access-service-token.write offline_access" });
+    const conn = await connectCloudflare({ ...t.d, http: cf.http });
+    expect(t.vault.items.get("cloudflare-refresh-token")).toBe(REFRESH);
+    expect(conn.approvedUntil).toBe("2026-12-09T12:00:00.000Z");
+    expect(conn.accessExpiresAt).toBe("2026-12-02T13:00:00.000Z");
+    expect(t.said.join("\n")).toContain("issued a refresh token");
+    expect(t.said.join("\n")).not.toContain(REFRESH);
   });
 });
 
@@ -211,7 +262,25 @@ describe("connect cloudflare — refusals", () => {
   it("a declined consent stores nothing", async () => {
     const t = deps();
     const b = fakeBrowser((u) => ({ query: { error: "access_denied", state: u.searchParams.get("state")! } }));
-    await expect(connectCloudflare({ ...t.d, open: b.open, loopback: b.loopback })).rejects.toThrow(/did not grant/);
+    await expect(connectCloudflare({ ...t.d, open: b.open, loopback: b.loopback })).rejects.toThrow(/did not grant.*Cloudflare said: access_denied;/);
+    expect(t.vault.items.size).toBe(0);
+  });
+
+  it("a refused authorization carries Cloudflare's own error and description, sanitized and capped (seen live: invalid_scope)", async () => {
+    const t = deps();
+    const desc = "The requested scope is invalid, unknown, or malformed. The OAuth 2.0 Client is not allowed to request scope 'offline_access'.";
+    const b = fakeBrowser((u) => ({
+      query: { error: "invalid_scope", error_description: `${desc}\u0007\n${"x".repeat(400)}`, state: u.searchParams.get("state")! },
+    }));
+    const err = (await connectCloudflare({ ...t.d, open: b.open, loopback: b.loopback }).catch((e: Error) => e)) as Error;
+    expect(err).toBeInstanceOf(ConnectError);
+    expect(err.message).toContain(`Cloudflare did not grant access (declined or failed) — Cloudflare said: invalid_scope: ${desc}`);
+    expect(err.message).not.toMatch(/[\x00-\x1f\x7f]/);
+    // Control characters are stripped and the description is cut at 300 characters.
+    expect(err.message).toBe(
+      `Cloudflare did not grant access (declined or failed) — Cloudflare said: invalid_scope: ${(desc + "x".repeat(400)).slice(0, 300)}; nothing was stored`,
+    );
+    expect(t.cf.calls).toHaveLength(0);
     expect(t.vault.items.size).toBe(0);
   });
 
@@ -224,7 +293,7 @@ describe("connect cloudflare — refusals", () => {
 
   it("a grant wider than asked is refused AND revoked at Cloudflare", async () => {
     const t = deps();
-    const cf = fakeCloudflare({ scope: "access-service-token.write offline_access account-settings.write" });
+    const cf = fakeCloudflare({ refresh: true, scope: "access-service-token.write offline_access account-settings.write" });
     await expect(connectCloudflare({ ...t.d, http: cf.http })).rejects.toThrow(/more than was asked \(account-settings\.write\)/);
     const revokes = cf.calls.filter((c) => c.url === CF_REVOKE_URL).map((c) => new URLSearchParams(c.body).get("token"));
     expect(revokes).toEqual([REFRESH, ACCESS]);
@@ -237,12 +306,20 @@ describe("connect cloudflare — refusals", () => {
     await expect(connectCloudflare({ ...t.d, http: cf.http })).rejects.toThrow(/did not grant access-service-token\.write/);
   });
 
-  it("a failed token exchange reports the HTTP status only, never the body", async () => {
+  it("a failed token exchange reports the status and Cloudflare's error fields only, never the rest of the body or the code", async () => {
     const t = deps();
-    const cf = fakeCloudflare({ tokenStatus: 400 });
+    const cf = fakeCloudflare({
+      tokenStatus: 400,
+      tokenError: { error: "invalid_grant", error_description: "The authorization code auth-code-xyz has expired.", leaked: ACCESS },
+    });
     const err = await connectCloudflare({ ...t.d, http: cf.http }).catch((e: Error) => e);
-    expect((err as Error).message).toBe("Cloudflare token exchange failed (HTTP 400); nothing was stored");
+    expect((err as Error).message).toBe(
+      "Cloudflare token exchange failed (HTTP 400) — Cloudflare said: invalid_grant: The authorization code [redacted] has expired.; nothing was stored",
+    );
     expect((err as Error).message).not.toContain(ACCESS);
+    // A body that is not JSON adds nothing.
+    const bare: typeof cf.http = async (url, init) => (url === CF_TOKEN_URL ? { status: 502, text: async () => "<html>" } : cf.http(url, init));
+    await expect(connectCloudflare({ ...deps().d, http: bare })).rejects.toThrow(/^Cloudflare token exchange failed \(HTTP 502\); nothing was stored$/);
   });
 
   it("an approval that reaches several accounts needs --account-id; a named account it does not reach is refused", async () => {
@@ -306,7 +383,7 @@ describe("token source — expiry and refresh", () => {
   });
 
   it("refreshes a stale access token, writes both new tokens back, reports the new expiry", async () => {
-    const cf = fakeCloudflare();
+    const cf = fakeCloudflare({ refresh: true });
     const vault = filled();
     const seen: string[] = [];
     const src = cloudflareTokenSource({ connection: conn, vault, http: cf.http, now: () => T0 + 2 * 3_600_000, onRefreshed: (e) => seen.push(e) });
@@ -328,10 +405,23 @@ describe("token source — expiry and refresh", () => {
     const v = filled();
     v.items.delete("cloudflare-refresh-token");
     const late = () => T0 + 2 * 3_600_000;
-    await expect(cloudflareTokenSource({ connection: conn, vault: v, http: fakeCloudflare().http, now: late })()).rejects.toThrow(/no refresh token/);
-    await expect(
-      cloudflareTokenSource({ connection: conn, vault: filled(), http: fakeCloudflare({ tokenStatus: 401 }).http, now: late })(),
-    ).rejects.toThrow(/refresh failed \(HTTP 401\)/);
+    await expect(cloudflareTokenSource({ connection: conn, vault: v, http: fakeCloudflare().http, now: late })()).rejects.toThrow(
+      /no refresh token .*run `secretsminter connect cloudflare` again/,
+    );
+    const failed = fakeCloudflare({ tokenStatus: 401, tokenError: { error: "invalid_grant", error_description: `token ${REFRESH} revoked` } });
+    const err = (await cloudflareTokenSource({ connection: conn, vault: filled(), http: failed.http, now: late })().catch((e: Error) => e)) as Error;
+    expect(err.message).toMatch(/refresh failed \(HTTP 401\) — Cloudflare said: invalid_grant: token \[redacted\] revoked; run/);
+    expect(err.message).not.toContain(REFRESH);
+  });
+
+  it("an approval with no refresh token (as connect records it today) refuses once its one access token's time is up", async () => {
+    const once: CloudflareConnection = { ...conn, scopes: ["access-service-token.write"], approvedUntil: conn.accessExpiresAt };
+    const v = filled();
+    v.items.delete("cloudflare-refresh-token");
+    expect(await cloudflareTokenSource({ connection: once, vault: v, now: () => T0 + 60_000 })()).toBe(ACCESS);
+    await expect(cloudflareTokenSource({ connection: once, vault: v, now: () => Date.parse(once.approvedUntil) })()).rejects.toThrow(
+      /approval expired .*secretsminter connect cloudflare/,
+    );
   });
 });
 

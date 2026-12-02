@@ -6,6 +6,9 @@
  */
 
 import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 function generateManifestKeypair(): { publicKeyPem: string; privateKeyPem: string } {
   const k = generateKeyPairSync("ed25519");
@@ -37,6 +40,7 @@ import {
   runConnect,
   runDisconnect,
   statusLines,
+  writeConnectionsFile,
   type ConnectDeps,
 } from "../src/connect.js";
 
@@ -63,7 +67,11 @@ class FakeVault implements BootstrapVault {
   }
 }
 
-function world(env: Record<string, string> = {}) {
+/**
+ * `refresh: true` models a client Cloudflare issues a refresh token to. By default it does not, as
+ * seen live on 2026-12-02 (a dashboard-registered client is refused `offline_access`).
+ */
+function world(env: Record<string, string> = {}, opts: { refresh?: boolean } = {}) {
   const files = new Map<string, string>();
   const vault = new FakeVault();
   const said: string[] = [];
@@ -71,7 +79,14 @@ function world(env: Record<string, string> = {}) {
   const http: ConnectHttp = async (url, init) => {
     calls.push({ url, method: init.method });
     const r = (status: number, body: unknown) => ({ status, text: async () => JSON.stringify(body) });
-    if (url === CF_TOKEN_URL) return r(200, { access_token: ACCESS, refresh_token: REFRESH, expires_in: 3600, scope: "access-service-token.write offline_access" });
+    if (url === CF_TOKEN_URL) {
+      return r(
+        200,
+        opts.refresh
+          ? { access_token: ACCESS, refresh_token: REFRESH, expires_in: 3600, scope: "access-service-token.write offline_access" }
+          : { access_token: ACCESS, expires_in: 3600, scope: "access-service-token.write" },
+      );
+    }
     if (url.includes("api.cloudflare.com/client/v4/accounts")) return r(200, { result: [{ id: ACCOUNT }] });
     if (url === CF_REVOKE_URL) return r(200, {});
     if (url.includes("/app/installations/777") && init.method === "DELETE") return r(204, {});
@@ -112,14 +127,47 @@ describe("secretsminter connect cloudflare", () => {
     const w = world();
     await runConnect(["cloudflare", "--client-id", CLIENT], w.deps);
     const onDisk = w.files.get(REC_PATH)!;
-    expect(parseConnections(onDisk).cloudflare).toMatchObject({ clientId: CLIENT, accountId: ACCOUNT, approvedUntil: "2026-12-09T12:00:00.000Z" });
+    // No refresh token: the approval is one access-token lifetime, and the operator is told to re-run.
+    expect(parseConnections(onDisk).cloudflare).toMatchObject({ clientId: CLIENT, accountId: ACCOUNT, approvedUntil: "2026-12-02T13:00:00.000Z" });
     expect(w.vault.items.get("cloudflare-access-token")).toBe(ACCESS);
+    expect(w.said.join("\n")).toContain("3600 s, as Cloudflare stated");
+    expect(w.said.join("\n")).toContain("No refresh token: when that time passes, run `secretsminter connect cloudflare` again");
     for (const v of [ACCESS, REFRESH, "c0de"]) {
       expect(onDisk).not.toContain(v);
       expect(w.said.join("\n")).not.toContain(v);
     }
     // A second run (a refresh of the approval) needs no flags: the client id is in the record.
     await runConnect(["cloudflare"], w.deps);
+  });
+
+  it("with a refresh token, the approval runs the manifest lifetime and no re-run warning is printed", async () => {
+    const w = world({}, { refresh: true });
+    await runConnect(["cloudflare", "--client-id", CLIENT], w.deps);
+    expect(parseConnections(w.files.get(REC_PATH)!).cloudflare?.approvedUntil).toBe("2026-12-09T12:00:00.000Z");
+    expect(w.vault.items.get("cloudflare-refresh-token")).toBe(REFRESH);
+    expect(w.said.join("\n")).not.toContain("No refresh token");
+  });
+
+  it("a first connect writes the record even when its directory does not exist yet (created 0700, file 0600)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sm-connect-"));
+    try {
+      const path = join(root, "nested", ".secretsminter", "connections.json");
+      const w = world({ SECRETSMINTER_CONNECTIONS: path });
+      await runConnect(["cloudflare", "--client-id", CLIENT], {
+        ...w.deps,
+        readText: (p) => (existsSync(p) ? readFileSync(p, "utf8") : null),
+        writeText: writeConnectionsFile,
+      });
+      expect(parseConnections(readFileSync(path, "utf8")).cloudflare?.accountId).toBe(ACCOUNT);
+      expect(statSync(join(root, "nested", ".secretsminter")).mode & 0o777).toBe(0o700);
+      expect(statSync(join(root, "nested")).mode & 0o777).toBe(0o700);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      // Writing again over an existing directory and file works too.
+      writeConnectionsFile(path, "{}\n");
+      expect(readFileSync(path, "utf8")).toBe("{}\n");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("refuses to run where there is no keychain", async () => {
@@ -252,9 +300,18 @@ describe("record, lifetime and boundaries", () => {
     expect(connectionsPathFor({ connectionsPath: "/x/c.json", manifestPath: "/etc/sm/manifest.json" })).toBe("/x/c.json");
   });
 
+  it("status says an approval without a refresh token lasts one access-token lifetime, and to re-run connect when it expires", () => {
+    const once = { ...CF, approvedUntil: CF.accessExpiresAt };
+    const live = statusLines({ version: 1, cloudflare: once }, T0);
+    expect(live[0]).toContain(`approved until ${once.approvedUntil} (no refresh token: lasts one access-token lifetime; when it expires, run \`secretsminter connect cloudflare\` again)`);
+    expect(statusLines({ version: 1, cloudflare: once }, Date.parse(once.approvedUntil))[0]).toContain(`EXPIRED ${once.approvedUntil} (no refresh token`);
+    // A renewable approval says nothing extra while it holds.
+    expect(statusLines({ version: 1, cloudflare: CF }, T0)[0]).toMatch(/approved until 2026-12-09T12:00:00\.000Z$/);
+  });
+
   it("status marks an expired approval and an app registered but not installed", () => {
     const lines = statusLines({ version: 1, cloudflare: CF, githubApp: { appId: "1", slug: "s" } }, Date.parse("2027-01-01T00:00:00Z"));
-    expect(lines[0]).toContain("EXPIRED 2026-12-09T12:00:00.000Z");
+    expect(lines[0]).toContain("EXPIRED 2026-12-09T12:00:00.000Z (run `secretsminter connect cloudflare` again)");
     expect(lines[1]).toContain("registered but not installed");
   });
 

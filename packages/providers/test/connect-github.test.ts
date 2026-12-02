@@ -45,6 +45,8 @@ interface GhOpts {
   repos?: string[];
   permissions?: Record<string, string>;
   conversionStatus?: number;
+  conversionBody?: Record<string, unknown>;
+  installReadStatus?: number;
 }
 
 function fakeGithub(o: GhOpts = {}) {
@@ -53,7 +55,7 @@ function fakeGithub(o: GhOpts = {}) {
     calls.push({ url, method: init.method, ...(init.headers["Authorization"] ? { auth: init.headers["Authorization"] } : {}) });
     const reply = (status: number, body: unknown) => ({ status, text: async () => JSON.stringify(body) });
     if (url.endsWith("/app-manifests/temp-code-123/conversions")) {
-      if (o.conversionStatus) return reply(o.conversionStatus, { pem: PEM });
+      if (o.conversionStatus) return reply(o.conversionStatus, o.conversionBody ?? { pem: PEM });
       return reply(201, {
         id: 424242,
         slug: "secretsminter-abc123",
@@ -65,6 +67,7 @@ function fakeGithub(o: GhOpts = {}) {
       });
     }
     if (url.endsWith("/app/installations/777") && init.method === "GET") {
+      if (o.installReadStatus) return reply(o.installReadStatus, { message: "Bad credentials", documentation_url: "https://docs.github.com/rest", pem: PEM });
       return reply(200, {
         app_id: 424242,
         account: { login: "scorellis" },
@@ -86,7 +89,17 @@ function fakeGithub(o: GhOpts = {}) {
  * A fake listener plus a fake browser that walks GitHub's pages: it loads the start page, "submits"
  * the form (GitHub redirects back with a code), follows the 302 to the install page, and "installs".
  */
-function fakeBrowser(opts: { createdState?: (s: string) => string; installState?: (s: string) => string | null; host?: string } = {}) {
+function fakeBrowser(
+  opts: {
+    createdState?: (s: string) => string;
+    installState?: (s: string) => string | null;
+    host?: string;
+    /** Replaces the query GitHub sends back to /github/created (given this run's state). */
+    createdQuery?: (s: string) => Record<string, string>;
+    /** Replaces the query GitHub sends back to /github/installed (given this run's state). */
+    installQuery?: (s: string) => Record<string, string>;
+  } = {},
+) {
   let handler: LoopbackHandler | undefined;
   const opened: string[] = [];
   const pages: LoopbackReply[] = [];
@@ -98,7 +111,10 @@ function fakeBrowser(opts: { createdState?: (s: string) => string; installState?
   const install = async (installUrl: string) => {
     const st = new URL(installUrl).searchParams.get("state")!;
     const sent = opts.installState ? opts.installState(st) : st;
-    await visit("/github/installed", { installation_id: "777", setup_action: "install", ...(sent !== null ? { state: sent } : {}) });
+    await visit(
+      "/github/installed",
+      opts.installQuery ? opts.installQuery(st) : { installation_id: "777", setup_action: "install", ...(sent !== null ? { state: sent } : {}) },
+    );
   };
   const loopback: LoopbackFactory = async (h) => {
     handler = h;
@@ -114,7 +130,10 @@ function fakeBrowser(opts: { createdState?: (s: string) => string; installState?
           if (!action) return;
           opened.push(action); // what the browser would POST to
           const st = new URL(action).searchParams.get("state")!;
-          const created = await visit("/github/created", { code: "temp-code-123", state: opts.createdState ? opts.createdState(st) : st });
+          const created = await visit(
+            "/github/created",
+            opts.createdQuery ? opts.createdQuery(st) : { code: "temp-code-123", state: opts.createdState ? opts.createdState(st) : st },
+          );
           if (created.location) {
             opened.push(created.location);
             await install(created.location);
@@ -254,10 +273,35 @@ describe("connect github — refusals", () => {
     expect(t.vault.items.size).toBe(0);
   });
 
-  it("a failed conversion reports the HTTP status only", async () => {
+  it("a failed conversion reports the HTTP status only when GitHub gave no message (the key in the body is never read)", async () => {
     const t = setup({ conversionStatus: 422 });
     const err = (await connectGithub(t.d).catch((e: Error) => e)) as Error;
     expect(err.message).toBe("GitHub app conversion failed (HTTP 422); nothing was stored");
+  });
+
+  it("a failed conversion carries GitHub's own message, with the code redacted and nothing else from the body", async () => {
+    const t = setup({ conversionStatus: 404, conversionBody: { message: "Code temp-code-123 not found or expired", documentation_url: "https://docs.github.com", pem: PEM } });
+    const err = (await connectGithub(t.d).catch((e: Error) => e)) as Error;
+    expect(err.message).toBe("GitHub app conversion failed (HTTP 404) — GitHub said: Code [redacted] not found or expired; nothing was stored");
+    expect(t.vault.items.size).toBe(0);
+  });
+
+  it("a created-redirect with GitHub's error instead of a code says why", async () => {
+    const t = setup({}, { createdQuery: (st) => ({ error: "access_denied", error_description: "The user cancelled.\u0000", state: st }) });
+    await expect(connectGithub(t.d)).rejects.toThrow(/^GitHub did not return an app code — GitHub said: access_denied: The user cancelled\.; nothing was stored$/);
+    expect(t.vault.items.size).toBe(0);
+  });
+
+  it("an install that was only REQUESTED (setup_action=request, no installation id) says an owner must approve it", async () => {
+    const t = setup({}, { installQuery: (st) => ({ setup_action: "request", state: st }) });
+    await expect(connectGithub(t.d)).rejects.toThrow(/did not return an installation id \(the install was only requested; an owner of the account must approve it/);
+  });
+
+  it("an installation that cannot be read carries GitHub's message (never the rest of the body) and is uninstalled", async () => {
+    const t = setup({ installReadStatus: 401 });
+    const err = (await connectGithub(t.d).catch((e: Error) => e)) as Error;
+    expect(err.message).toMatch(/^the installation could not be read \(HTTP 401\) — GitHub said: Bad credentials; the installation was removed/);
+    expect(err.message).not.toContain("BEGIN");
   });
 
   it.each([
