@@ -5,6 +5,9 @@
  * Dispatches on `process.argv[2]`:
  *   - `init`   — scaffold the operator config (keypair + signed empty manifest + approvals), then exit.
  *   - `allow`  — append a destination to the allow-list and re-sign, then exit.
+ *   - `connect cloudflare|github|status`, `disconnect [cloudflare|github]` — the approval-click
+ *                bootstrap (story 0029): the operator approves in the browser; credentials go to the
+ *                macOS keychain; nothing is printed but ids and expiry.
  *   - (none)   — the original behavior: assemble the broker from env, start the rotation loop, and
  *                (unless `SECRETSMINTER_SERVE=loop`) serve the MCP over stdio.
  *
@@ -15,8 +18,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { serveStdio } from "@secretsminter/mcp";
+import { keychainVault, KeychainStore } from "@secretsminter/providers";
 import { buildBroker } from "./build.js";
 import { configFromEnv } from "./config.js";
+import { runConnect, runDisconnect, writeConnectionsFile, type ConnectDeps } from "./connect.js";
 import { loadEnvFile } from "./env.js";
 import {
   parseAllowArgs,
@@ -130,6 +135,21 @@ async function serve(argv: readonly string[]): Promise<void> {
   }
 }
 
+/** Real wiring for `connect`/`disconnect`. Loads `--env-file`, else ./.secretsminter/.env, else ./.env. */
+function connectDeps(argv: readonly string[]): ConnectDeps {
+  const explicit = envFileArg(argv);
+  const path = explicit ?? (existsSync("./.secretsminter/.env") ? "./.secretsminter/.env" : "./.env");
+  if (existsSync(path)) loadEnvFile(readFileSync(path, "utf8"), process.env);
+  return {
+    config: configFromEnv(),
+    env: process.env,
+    readText: (p) => (existsSync(p) ? readFileSync(p, "utf8") : null),
+    writeText: writeConnectionsFile,
+    vault: process.platform === "darwin" ? keychainVault(new KeychainStore()) : null,
+    say: (line) => process.stderr.write(`secretsminter: ${line}\n`),
+  };
+}
+
 async function main(): Promise<void> {
   const sub = process.argv[2];
   const rest = process.argv.slice(3);
@@ -140,6 +160,14 @@ async function main(): Promise<void> {
   }
   if (sub === "allow") {
     runAllowCommand(rest);
+    return;
+  }
+  if (sub === "connect") {
+    await runConnect(rest, connectDeps(rest));
+    return;
+  }
+  if (sub === "disconnect") {
+    await runDisconnect(rest, connectDeps(rest));
     return;
   }
   await serve(process.argv.slice(2));

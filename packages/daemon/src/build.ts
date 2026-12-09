@@ -43,8 +43,11 @@ import {
   KeychainStore,
   LocalSecretProvider,
   SupabaseProvider,
+  keychainVault,
+  type BootstrapVault,
 } from "@secretsminter/providers";
 import type { DaemonConfig } from "./config.js";
+import { connectedProviders, connectionsPathFor, parseConnections, writeConnectionsFile } from "./connect.js";
 
 export interface DaemonIo {
   /** File contents, or null if absent. */
@@ -52,12 +55,17 @@ export interface DaemonIo {
   env: Record<string, string | undefined>;
   /** The OS (`process.platform`); the keychain store registers only on "darwin". */
   platform?: string;
+  /** Writes a value-free file (the connections record, after a token refresh). */
+  writeText?: (path: string, data: string) => void;
+  /** Where `secretsminter connect` put the bootstrap credentials. Default: the macOS keychain. */
+  vault?: BootstrapVault;
 }
 
 export const defaultIo: DaemonIo = {
   readText: (p) => (existsSync(p) ? readFileSync(p, "utf8") : null),
   env: process.env,
   platform: process.platform,
+  writeText: writeConnectionsFile,
 };
 
 /**
@@ -111,6 +119,32 @@ export function buildBroker(config: DaemonConfig, io: DaemonIo = defaultIo): Ass
     }
   };
   for (const id of PROVIDER_IDS) tryProvider(id, () => PROVIDER_FACTORIES[id](io.env));
+
+  // Approval-click bootstrap (story 0029): what `.env` did not configure, a recorded approval may.
+  // The credentials stay in the keychain; only the value-free record is read here.
+  const isMac = (io.platform ?? process.platform) === "darwin";
+  const connectionsPath = connectionsPathFor(config);
+  const record = parseConnections(io.readText(connectionsPath));
+  const vault = io.vault ?? (isMac ? keychainVault(new KeychainStore({ platform: "darwin" })) : undefined);
+  if (vault !== undefined && (record.cloudflare !== undefined || record.github !== undefined)) {
+    const writeText = io.writeText;
+    const connected = connectedProviders({
+      record,
+      vault,
+      env: io.env,
+      ...(writeText
+        ? {
+            persistAccessExpiry: (accessExpiresAt: string) => {
+              const now = parseConnections(io.readText(connectionsPath));
+              if (now.cloudflare === undefined) return;
+              writeText(connectionsPath, `${JSON.stringify({ ...now, cloudflare: { ...now.cloudflare, accessExpiresAt } }, null, 2)}\n`);
+            },
+          }
+        : {}),
+    });
+    if (!providers.has("cloudflare-access") && connected.cloudflareAccess) providers.set("cloudflare-access", connected.cloudflareAccess);
+    if (!providers.has("github") && connected.github) providers.set("github", connected.github);
+  }
 
   // Stores — a GitHub Actions store if the GitHub provider is configured (it supplies the auth token).
   const stores = new Map<StoreId, Store>();

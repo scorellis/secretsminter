@@ -14,7 +14,9 @@
  */
 
 import { createSign } from "node:crypto";
+import { createRequire } from "node:module";
 import {
+  SafeReasonError,
   SecretValue,
   type MintInput,
   type MintedSecret,
@@ -54,9 +56,14 @@ interface SodiumLike {
   to_base64(b: Uint8Array, v: number): string;
 }
 
-const defaultSeal: SealFn = async (plaintext, publicKeyBase64) => {
-  const mod = await import("libsodium-wrappers");
-  const sodium = ((mod as { default?: SodiumLike }).default ?? (mod as unknown)) as SodiumLike;
+/**
+ * GitHub's sealed box (libsodium `crypto_box_seal`). Loaded through `require`, not `import`:
+ * libsodium-wrappers 0.7.16's ES-module entry imports `./libsodium.mjs`, a file that ships in the
+ * separate `libsodium` package, so `import("libsodium-wrappers")` fails with ERR_MODULE_NOT_FOUND
+ * under plain Node. Its CommonJS build resolves correctly. This broke the first live mint.
+ */
+export const sealForGithubActions: SealFn = async (plaintext, publicKeyBase64) => {
+  const sodium = createRequire(import.meta.url)("libsodium-wrappers") as SodiumLike;
   await sodium.ready;
   const key = sodium.from_base64(publicKeyBase64, sodium.base64_variants.ORIGINAL);
   const sealed = sodium.crypto_box_seal(sodium.from_string(plaintext), key);
@@ -79,7 +86,9 @@ export function makeAppJwt(appId: string, privateKeyPem: string, nowSeconds: num
 export interface GithubConfig {
   readonly appId: string;
   readonly installationId: string;
-  readonly privateKeyPem: string;
+  /** The App private key PEM (the `.env` route), or a function that yields it from the keychain
+   *  (story 0029's `connect github` route; it enforces the approval's expiry). */
+  readonly privateKeyPem: string | (() => Promise<string>);
   readonly http?: HttpFn;
   /** ms-since-epoch clock, for the JWT's iat/exp. Injectable for tests. */
   readonly now?: () => number;
@@ -94,7 +103,7 @@ export class GithubProvider implements Provider {
   readonly id = "github" as const;
   readonly #appId: string;
   readonly #installationId: string;
-  readonly #privateKeyPem: string;
+  readonly #privateKeyPem: string | (() => Promise<string>);
   readonly #http: HttpFn;
   readonly #now: () => number;
 
@@ -122,19 +131,20 @@ export class GithubProvider implements Provider {
 
   /** Mint a fresh installation token (~1h). Public so a Store can use it for its own auth. */
   async installationToken(): Promise<{ token: string; expiresAt?: string }> {
-    const jwt = makeAppJwt(this.#appId, this.#privateKeyPem, Math.floor(this.#now() / 1000));
+    const pem = typeof this.#privateKeyPem === "string" ? this.#privateKeyPem : await this.#privateKeyPem();
+    const jwt = makeAppJwt(this.#appId, pem, Math.floor(this.#now() / 1000));
     const res = await this.#http(
       `${GH_API}/app/installations/${this.#installationId}/access_tokens`,
       { method: "POST", headers: { ...GH_HEADERS, Authorization: `Bearer ${jwt}` } },
     );
-    if (res.status >= 400) throw new Error(`github installation-token failed (HTTP ${res.status})`);
+    if (res.status >= 400) throw new SafeReasonError(`github-installation-token-http-${res.status}`, `github installation-token failed (HTTP ${res.status})`);
     let parsed: InstallationToken;
     try {
       parsed = JSON.parse(await res.text()) as InstallationToken;
     } catch {
-      throw new Error("github installation-token: response was not valid JSON");
+      throw new SafeReasonError("github-installation-token-bad-response", "github installation-token: response was not valid JSON");
     }
-    if (!parsed.token) throw new Error("github installation-token: no token in response");
+    if (!parsed.token) throw new SafeReasonError("github-installation-token-bad-response", "github installation-token: no token in response");
     return parsed.expires_at !== undefined
       ? { token: parsed.token, expiresAt: parsed.expires_at }
       : { token: parsed.token };
@@ -198,7 +208,7 @@ export class GithubActionsStore implements Store {
   constructor(cfg: GithubActionsStoreConfig) {
     this.#getToken = cfg.getInstallationToken;
     this.#http = cfg.http ?? defaultHttp;
-    this.#seal = cfg.seal ?? defaultSeal;
+    this.#seal = cfg.seal ?? sealForGithubActions;
   }
 
   async place(target: PlaceTarget, secret: MintedSecret): Promise<void> {
@@ -221,18 +231,26 @@ export class GithubActionsStore implements Store {
     const auth = { ...GH_HEADERS, Authorization: `Bearer ${token}` };
 
     const keyRes = await this.#http(`${GH_API}/repos/${repoPath}/actions/secrets/public-key`, { headers: auth });
-    if (keyRes.status >= 400) throw new Error(`github public-key failed (HTTP ${keyRes.status})`);
+    if (keyRes.status >= 400) throw new SafeReasonError(`github-public-key-http-${keyRes.status}`, `github public-key failed (HTTP ${keyRes.status})`);
     const pk = JSON.parse(await keyRes.text()) as { key?: string; key_id?: string };
-    if (!pk.key || !pk.key_id) throw new Error("github public-key: malformed response");
+    if (!pk.key || !pk.key_id) throw new SafeReasonError("github-public-key-bad-response", "github public-key: malformed response");
     const keyId = pk.key_id;
 
     // Seal EVERY value before writing ANY, so an encryption failure writes nothing. Only ciphertext
     // leaves the process; plaintext exists here only as the argument to the sealed box.
     const writes: { name: string; ciphertext: string }[] = [];
+    // A seal failure's own error may echo its input; report only that sealing failed.
+    const seal = async (plaintext: string, key: string): Promise<string> => {
+      try {
+        return await this.#seal(plaintext, key);
+      } catch {
+        throw new SafeReasonError("github-seal-failed", "github-actions store: sealed-box encryption failed");
+      }
+    };
     if (secret.companion !== undefined && target.companionName !== undefined) {
-      writes.push({ name: target.companionName, ciphertext: await this.#seal(secret.companion.expose(), pk.key) });
+      writes.push({ name: target.companionName, ciphertext: await seal(secret.companion.expose(), pk.key) });
     }
-    writes.push({ name: target.name, ciphertext: await this.#seal(secret.material.expose(), pk.key) });
+    writes.push({ name: target.name, ciphertext: await seal(secret.material.expose(), pk.key) });
 
     const put = async (name: string, ciphertext: string): Promise<number> =>
       (
@@ -245,7 +263,7 @@ export class GithubActionsStore implements Store {
 
     if (writes.length === 1) {
       const status = await put(writes[0]!.name, writes[0]!.ciphertext);
-      if (status >= 400) throw new Error(`github put-secret failed (HTTP ${status})`);
+      if (status >= 400) throw new SafeReasonError(`github-put-secret-http-${status}`, `github put-secret failed (HTTP ${status})`);
       return;
     }
 

@@ -116,6 +116,26 @@ function distinctVendorRef(fresh: MintedSecret, old: SecretDescriptor | null): s
   return ref;
 }
 
+/** A reason code is a short lowercase slug: letters, digits and dashes. Nothing else can carry a value. */
+const REASON_CODE = /^[a-z][a-z0-9-]{1,79}$/;
+/** A Node runtime error code (`ERR_MODULE_NOT_FOUND`, `ECONNREFUSED`, ...) — a constant, never data. */
+const RUNTIME_CODE = /^(ERR_[A-Z0-9_]{1,60}|E[A-Z]{2,20})$/;
+
+/**
+ * An error that names its own cause as a safe reason code (e.g. `github-put-secret-http-403`), so a
+ * failed mint says what failed instead of a bare "error". The code is checked against a strict slug
+ * pattern when constructed and again when classified; the message is free text and is never reported.
+ */
+export class SafeReasonError extends Error {
+  readonly reasonCode: string;
+  constructor(reasonCode: string, message: string) {
+    super(message);
+    if (!REASON_CODE.test(reasonCode)) throw new Error("SafeReasonError: reason code must be a lowercase slug");
+    this.name = "SafeReasonError";
+    this.reasonCode = reasonCode;
+  }
+}
+
 /** Map any thrown error to a safe, non-secret reason code — never the raw message. */
 function classifyError(err: unknown): string {
   if (err instanceof KillSwitchEngagedError) return "kill-switch-engaged";
@@ -130,6 +150,15 @@ function classifyError(err: unknown): string {
   if (name === "OldCredentialNotRevokedError") return "old-credential-not-revoked";
   if (name === "PairShapeError") return "pair-shape-mismatch";
   if (name === "PairPlacementError") return "pair-placement-failed";
+  if (name === "ConnectError") return "connect-required";
+  if (name === "SafeReasonError") {
+    const code = (err as { reasonCode?: unknown }).reasonCode;
+    if (typeof code === "string" && REASON_CODE.test(code)) return code;
+  }
+  const runtime = err instanceof Error ? (err as { code?: unknown }).code : undefined;
+  if (typeof runtime === "string" && RUNTIME_CODE.test(runtime)) {
+    return `runtime-${runtime.toLowerCase().replace(/_/g, "-")}`;
+  }
   return "error";
 }
 
@@ -294,7 +323,7 @@ export class Broker {
         // still serves.
         if (store.activate) await store.activate(req.target);
         const verified = await provider.verify(descriptor, secret);
-        if (!verified) throw new Error("verify probe failed");
+        if (!verified) throw new SafeReasonError("verify-failed", "verify probe failed");
       } catch (err) {
         // Compensate: a vendor-side credential minted for a placement that did not complete is an
         // orphan nobody holds. Revoke it (story 0026) so a failure leaves neither value live anywhere.
@@ -371,7 +400,7 @@ export class Broker {
         } else {
           const secret = await p.rotate(descriptor);
           const verified = await p.verify(descriptor, secret);
-          if (!verified) throw new Error("verify probe failed");
+          if (!verified) throw new SafeReasonError("verify-failed", "verify probe failed");
         }
         // Self-maintaining loop: advance this secret's next rotation from now.
         const sched = this.#schedule.get(secretId);
@@ -435,11 +464,11 @@ export class Broker {
     const next: SecretDescriptor = { ...old, vendorRef: freshRef };
     try {
       assertPairShape(old.target, fresh);
-      if (!(await p.verify(next, fresh))) throw new Error("verify probe failed");
+      if (!(await p.verify(next, fresh))) throw new SafeReasonError("verify-failed", "verify probe failed");
       await store.place(old.target, fresh);
       if (store.activate) {
         await store.activate(old.target);
-        if (!(await p.verify(next, fresh))) throw new Error("verify probe failed");
+        if (!(await p.verify(next, fresh))) throw new SafeReasonError("verify-failed", "verify probe failed");
       }
     } catch (err) {
       await this.#revokeOrphan(p, fresh, old);

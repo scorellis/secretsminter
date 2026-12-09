@@ -53,6 +53,9 @@ const SAFE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 /** Values the `security -i` tokeniser carries verbatim inside double quotes (spike-verified). */
 const SAFE_VALUE = /^[A-Za-z0-9._~+=/:-]{1,4096}$/;
 
+/** The keychain service that holds secretsminter's own bootstrap credentials (story 0029). */
+export const BOOTSTRAP_KEYCHAIN_SERVICE = "secretsminter-bootstrap";
+
 /** `security` exit code for "the specified item could not be found in the keychain". */
 const NOT_FOUND = 44;
 
@@ -90,6 +93,24 @@ export class KeychainStore implements Store {
     return new SecretValue(r.stdout.expose().replace(/\n$/, ""));
   }
 
+  /**
+   * Write one item directly, outside the broker. Used only for secretsminter's OWN bootstrap
+   * credentials (story 0029, service {@link BOOTSTRAP_KEYCHAIN_SERVICE}), which no allow-list governs
+   * because no agent can ask for them. Same stdin route, same value charset.
+   */
+  async write(service: string, account: string, value: SecretValue): Promise<void> {
+    checkName(service);
+    checkName(account);
+    await this.#write(service, account, value);
+  }
+
+  /** Delete one item. True when it is gone (deleted now, or already absent). */
+  async remove(service: string, account: string): Promise<boolean> {
+    checkName(service);
+    checkName(account);
+    return this.#remove(service, account);
+  }
+
   async #write(service: string, account: string, value: SecretValue): Promise<void> {
     if (!SAFE_VALUE.test(value.expose())) {
       throw new KeychainError("value has characters the stdin route cannot carry safely; refused");
@@ -110,6 +131,11 @@ export class KeychainStore implements Store {
     const service = target.service;
     if (service === undefined) throw new KeychainError("target.service is required");
     checkName(service);
+    // secretsminter's own bootstrap credentials live under a reserved service. A placement there
+    // would let a minted value overwrite the broker's own authority; refuse it whatever the manifest says.
+    if (service === BOOTSTRAP_KEYCHAIN_SERVICE) {
+      throw new KeychainError("the bootstrap service is reserved for `secretsminter connect`; refused");
+    }
     checkName(target.name);
     if ((secret.companion !== undefined) !== (target.companionName !== undefined)) {
       throw new KeychainError("credential shape does not match the destination");

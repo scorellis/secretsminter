@@ -6,6 +6,42 @@ publishes packages.
 
 ## [Unreleased]
 
+### Fixed — first live mint (2026-12-02, story 0029)
+
+- **GitHub placement could not encrypt.** libsodium-wrappers 0.7.16's ES-module entry imports
+  `./libsodium.mjs`, which ships in the separate `libsodium` package, so the GitHub store's sealed box
+  failed with `ERR_MODULE_NOT_FOUND` under plain Node. The first live mint created a Cloudflare Access
+  token, failed to place it, revoked it 1.1 s later, and returned only `reason: "error"`. The store now
+  loads the package's CommonJS build. Every earlier test injected a fake seal; a new test runs the real one.
+- **Failures name their cause.** A failed mint, rotate or revoke reports a value-free reason code instead
+  of a bare `error`: `cloudflare-access-create-http-403`, `github-public-key-http-404`,
+  `github-put-secret-http-403`, `github-seal-failed`, `verify-failed`, `connect-required`, or a Node
+  runtime code such as `runtime-err-module-not-found`. Codes are checked against a strict slug pattern;
+  messages never reach the reason.
+
+### Added — approval-click bootstrap (2026-12-02, story 0029, PARTIAL)
+
+secretsminter's own Cloudflare and GitHub permissions now arrive through the operator's approvals in
+the browser, never pasted values. Built and tested against fakes; **no live run yet**.
+
+- **`secretsminter connect cloudflare`** — OAuth authorization code + PKCE (S256) on a loopback
+  listener, scope `access-service-token.write` only; a wider grant is refused and revoked. The access
+  token goes to the macOS keychain (service `secretsminter-bootstrap`). The first live run found that
+  Cloudflare refuses `offline_access` to a dashboard-registered client, so there is no refresh token and
+  an approval lasts one access-token lifetime: re-run `connect cloudflare` when it expires (`connect` and
+  `connect status` say so). The same run also led to: the vendor's error reason in every connect error
+  (sanitized, capped at 300 characters, run values redacted), `--account-id` trusted when `GET /accounts`
+  lists nothing, and the record's directory created (0700) before it is written.
+- **`secretsminter connect github --repo owner/name`** — the GitHub App Manifest flow (Secrets write,
+  Metadata read, private, no events); the code is converted in-process, the key goes to the keychain,
+  and the installation is verified through the API to reach exactly one repository.
+- **`connect status`, `disconnect [cloudflare|github]`** — value-free status; one command revokes at
+  both vendors and deletes the keychain items. CLI only, not MCP tools.
+- Approvals expire after `bootstrapApprovalHours` (new optional signed-manifest field, default 168).
+  The daemon wires the `cloudflare-access` provider and the GitHub provider + Actions store from the
+  value-free `connections.json` record plus the keychain when `.env` does not configure them.
+- The `keychain` store refuses any placement into the reserved `secretsminter-bootstrap` service.
+
 ### Added — Cloudflare Access service tokens + macOS Keychain store (2026-12-02, stories 0026 + 0028, PARTIAL)
 
 Built and unit-tested against fakes; **no live mint yet** — the first live run is the operator's

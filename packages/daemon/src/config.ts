@@ -19,6 +19,8 @@ export interface DaemonConfig {
   readonly alertLogPath?: string | undefined;
   /** Append-only hash-chained audit log. If unset, no audit is written. */
   readonly auditLogPath?: string | undefined;
+  /** Value-free record of the approval-click bootstrap (story 0029). If unset: beside the manifest. */
+  readonly connectionsPath?: string | undefined;
   /** How often the rotation loop ticks. */
   readonly rotationIntervalMs: number;
 }
@@ -38,6 +40,7 @@ export function configFromEnv(env: Record<string, string | undefined> = process.
     approvalsPath: str(env["SECRETSMINTER_APPROVALS"]),
     alertLogPath: str(env["SECRETSMINTER_ALERT_LOG"]),
     auditLogPath: str(env["SECRETSMINTER_AUDIT_LOG"]),
+    connectionsPath: str(env["SECRETSMINTER_CONNECTIONS"]),
     rotationIntervalMs: Number.isFinite(interval) && interval > 0 ? interval : 60_000,
   };
 }
